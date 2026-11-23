@@ -7,4 +7,6 @@ research/
 shim/out/
 xnu/out/
 xnu/out-*/
+tools/redwood/build/
+tools/redwood/out/
 __pycache__/
