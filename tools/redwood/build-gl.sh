@@ -13,7 +13,7 @@ CC=${CC:-clang}
 TARGET=${IOS_TARGET:-arm64-apple-ios16.5}
 M=${MESA_BUILD:-$ROOT/build/mesa}
 OUT=$ROOT/out
-FLAGS=(-target "$TARGET" -isysroot "$SDK" -O2 -fuse-ld=lld)
+FLAGS=(-target "$TARGET" -isysroot "$SDK" -O2 -fuse-ld=lld -Wl,-adhoc_codesign)
 
 [ -f "$M/out/libOSMesa.8.dylib" ] || { echo "build-gl.sh: run mk-mesa.sh first (no $M/out/libOSMesa.8.dylib)" >&2; exit 1; }
 mkdir -p "$OUT" "$OUT/obj"

@@ -19,11 +19,13 @@ mnt=$(mktemp -d)
 trap 'umount "$mnt" 2>/dev/null || true; rmdir "$mnt" 2>/dev/null || true' EXIT
 mount -o loop,force "$IMG" "$mnt"
 
-install -d -o 0 -g 0 "$mnt/redwood/lib" "$mnt/usr/local/bin"
+install -d -o 0 -g 0 "$mnt/redwood/lib" "$mnt/usr/local/bin" "$mnt/System/Library/LaunchDaemons"
 install -m 0644 -o 0 -g 0 "$HERE/out/libOSMesa.8.dylib" "$mnt/redwood/lib/libOSMesa.8.dylib"
 install -m 0644 -o 0 -g 0 "$HERE/out/libredwood-gl.dylib" "$mnt/redwood/lib/libredwood-gl.dylib"
 install -m 0755 -o 0 -g 0 "$HERE/out/gl_test" "$mnt/usr/local/bin/gl_test"
-install -m 0644 -o 0 -g 0 "$HERE/gltest.plist" "$mnt/Library/LaunchDaemons/org.redwood.gltest.plist"
+# Stock launchd on this port scans /System/Library/LaunchDaemons, not /Library/LaunchDaemons
+# (tools/install-daemons-systemdir.sh).
+install -m 0644 -o 0 -g 0 "$HERE/gltest.plist" "$mnt/System/Library/LaunchDaemons/org.redwood.gltest.plist"
 
 sync
 umount "$mnt"
@@ -33,5 +35,5 @@ echo "installed into $IMG:"
 echo "  /redwood/lib/libOSMesa.8.dylib"
 echo "  /redwood/lib/libredwood-gl.dylib"
 echo "  /usr/local/bin/gl_test"
-echo "  /Library/LaunchDaemons/org.redwood.gltest.plist"
+echo "  /System/Library/LaunchDaemons/org.redwood.gltest.plist"
 echo "boot with adreno=9 zap=1 gpuhold=1; result is in the persistent log and /tmp/gl_test.ppm"

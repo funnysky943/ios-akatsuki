@@ -33,9 +33,29 @@ its software renderer.
 - BO mapping uses `kIOMapWriteCombineCache`, matching the XZ3 client.
 - `gl_test` does not try to put a buffer on the panel; it leaves a PPM in
   `/tmp` because the XZ3 window server owns the only scanout path.
-- The `eagl_slots.txt` table is from **iOS 16.5 (20F66)**. The XZ3 root is
-  **iOS 16.7.16 (20H392)**, so the table must be regenerated before
-  `libredwood-gl.dylib` is injected into `backboardd` (see below).
+- The `eagl_slots.txt` table is from **iOS 16.5 (20F66)**. It was cross-checked
+  against the **iOS 16.7.16 (20H392)** dispatch layout of
+  `~/ios-sailfish/tools/sweetgl/ios-dispatch.txt` (a 20H392 port with working
+  GPU acceleration): all 409 entries sit at the same index; 395 differ only in
+  an `ARB`/`EXT`/`APPLE` alias, 13 are alias pairs of the same implementation
+  (`glDeleteProgram`/`glDeleteObjectARB`, `gliNoop`, …), and one 20F66 slot
+  (`glGetTexLevelParameterfv`) is a gap in the 20H392 scan. The table is
+  therefore valid for 20H392 as it is; see "20H392 status" below.
+
+## Build status (verified 2026-11-28, Linux x86_64)
+
+`mk-mesa.sh` + `build-gl.sh` complete with clang 23.1.3, `ld64.lld`, Mesa
+25.0.7, `DRIVERS=softpipe,freedreno` and the iPhoneOS 16.5 SDK:
+
+| Output | Size | Notes |
+| --- | --- | --- |
+| `out/libOSMesa.8.dylib` | 14.3 MiB | arm64 iOS 16.5 Mach-O, 1296 `gl*` exports, id `/redwood/lib/libOSMesa.8.dylib`, ad-hoc signed |
+| `out/libredwood-gl.dylib` | 516 KiB | arm64 iOS 16.5, EAGL shim, links `/redwood/lib/libOSMesa.8.dylib`, ad-hoc signed |
+| `out/gl_test` | 52 KiB | arm64 iOS 16.5, links `/redwood/lib/libOSMesa.8.dylib`, ad-hoc signed |
+
+`mkeagl.py` reports `409 entries: 356 passed on, 30 by hand, 23 without a
+function in the library`.
+
 
 ## Host build
 
@@ -49,16 +69,33 @@ tools/redwood/build-gl.sh                      # -> tools/redwood/out/{libOSMesa
 
 `mk-mesa.sh` downloads Mesa 25.0.7 from `archive.mesa3d.org` (SHA-256 checked)
 and creates a Python venv for Meson. `build-gl.sh` uses the host `clang` +
-`ld64.lld` and the iPhoneOS SDK; it needs `llvm-ar`, `llvm-ranlib`,
-`llvm-strip` and `install_name_tool`.
+`ld64.lld` and the iPhoneOS SDK; the tools are `llvm-ar`, `llvm-ranlib`,
+`llvm-strip`, `llvm-nm`, `llvm-install-name-tool` (or cctools'
+`install_name_tool`) and `ldid` (or `codesign`) for the ad-hoc signature.
+
+Two Linux-only fixes are in the scripts, not in Mesa:
+
+- `-Qunused-arguments` in the Meson cross-file. `-fuse-ld=lld` sits in the
+  compiler command so link probes use lld, but Meson compiles header probes
+  with `-c` and `-Werror=unused-command-line-argument`; without the flag every
+  header probe (`dlfcn.h` included) looks missing.
+- `llvm-strip` drops the code signature, so `mk-mesa.sh` re-signs the stripped
+  `libOSMesa.8.dylib` with `ldid -S`.
+
 
 ## Device test (user flashes manually)
 
-`install-into-image.sh` modifies a **raw** HFS+ root image, not the phone:
+The working 16.7.16 root is already a raw image on the Windows drive:
+`/run/media/sky/Windows/fixed-backup.img` — a 16 GiB **case-sensitive HFS+**
+(`HFSX`) volume, 3.7 GiB free, `SystemVersion.plist` = 16.7.16 / 20H392. The
+48 GiB file length is the `userdata` partition size; the volume itself is the
+first 16 GiB. The sparse copy `~/ios-akatsuki/ios16-root-backup.simg` is the
+pristine backup (48 GiB raw, 31307 chunks); keep it as is.
+
+`install-into-image.sh` modifies a raw image, never the phone:
 
 ```sh
-simg2img ios16-root-backup.simg ios16-root-backup.img   # if the source is sparse
-sudo tools/redwood/install-into-image.sh ios16-root-backup.img
+sudo tools/redwood/install-into-image.sh /run/media/sky/Windows/fixed-backup.img
 ```
 
 It installs:
@@ -66,31 +103,62 @@ It installs:
 - `/redwood/lib/libOSMesa.8.dylib`
 - `/redwood/lib/libredwood-gl.dylib`
 - `/usr/local/bin/gl_test`
-- `/Library/LaunchDaemons/org.redwood.gltest.plist`
+- `/System/Library/LaunchDaemons/org.redwood.gltest.plist`
 
-Boot the modified image with `adreno=9 zap=1 gpuhold=1`. The probe runs as an
-ordinary daemon (not from `/sbin/launchd`, which has no GPU user-client
-rights). Check the persistent kernel log for `gl_test:` lines and pull
-`/tmp/gl_test.ppm`.
+The plist goes to `/System/Library/LaunchDaemons`, not `/Library/LaunchDaemons`:
+this port carries no launchd patches, and stock launchd scans only the former
+(see `tools/install-daemons-systemdir.sh`). If that still does not run it,
+`tools/hijack-daemon.sh IMG com.apple.DumpPanic /usr/local/bin/gl_test` is the
+proven fallback.
 
-`OSMESA_SOFTWARE=1` makes the same probe use softpipe; if that renders and
-freedreno does not, the build is good and the kernel ABI is the problem.
+Flash the modified raw image (fastboot accepts raw; no `simg2img` needed):
 
-## iOS 16.7.16 adaptation (next step)
+```sh
+fastboot flash userdata /run/media/sky/Windows/fixed-backup.img
+```
 
-`eagl_slots.txt` is a table of offsets inside `-[EAGLContext
-getMacroContextPrivate]` of the 16.5 `OpenGLES.framework`. The 16.7.16 offsets
-almost certainly moved. Before injecting `libredwood-gl.dylib` into
-`backboardd`:
+or sparsify it first if space allows (`img2simg` needs ~14 GiB free):
+`img2simg fixed-backup.img fixed-backup.simg`.
 
-1. Extract `dyld_shared_cache_arm64e` from the 20H392 root.
-2. Disassemble 20H392's `OpenGLES.framework` `getMacroContextPrivate` and
-   record the offset of each slot.
-3. Regenerate `src/eagl_slots.txt` and rebuild `libredwood-gl.dylib`.
-4. Re-derive the `QuartzCore` `CA::WindowServer::EAGLServer` vtable slots that
-   dipper's `inject.c` replaces.
+Boot with `adreno=9 zap=1 gpuhold=1` (the GPU kernel bring-up). The probe must
+run as an ordinary daemon, not from `/sbin/launchd`, which has no GPU
+user-client rights. Check the persistent kernel log for `gl_test:` lines and
+pull `/tmp/gl_test.ppm`.
 
-Until then, only `gl_test` (which links OSMesa directly) is expected to work.
+For a software control run, set `GALLIUM_DRIVER=softpipe` in the daemon's
+environment (`EnvironmentVariables` in the plist). If softpipe renders and
+freedreno does not, the build is good and the kernel ABI or the GPU bring-up is
+the problem.
+
+## 20H392 status and backboardd injection (next step)
+
+`gl_test` needs no dispatch table: it calls OSMesa directly. Injecting
+`libredwood-gl.dylib` into `backboardd` needs three things, in this order:
+
+1. **AMFI dyld policy.** This kernel's `sweet_amfi` policy
+   (`xnu/patches/0025`, `0035`) implements only `mpo_vnode_check_signature`.
+   dyld asks AMFI which dyld flags it may honour; with no `mpo_policy_syscall`
+   the answer is `ENOPOLICY`, which dyld treats as "allow nothing", so
+   `DYLD_INSERT_LIBRARIES` is ignored. Port
+   `~/ios-sailfish/xnu/patches/0139-sailfish-amfi-dyld-policy.patch` (returns
+   `0x7b`: `@path`s, path variables, fallbacks, print variables, failed
+   insertions and interposing).
+2. **Deliver the variable.** Either port sailfish's `sweetenv` boot-arg
+   (`0104` + `0163`) or add `EnvironmentVariables` /
+   `DYLD_INSERT_LIBRARIES=/redwood/lib/libredwood-gl.dylib` to backboardd's
+   job in `/System/Library/xpc/launchd.plist`. The XZ3 cmdline already carries
+   `launchd_unsecure_cache=1`, so launchd reads that plist;
+   `tools/patch-launchd-plist.py` edits it.
+3. **QuartzCore.** `eagl.c`'s constructor swizzles `EAGLContext` methods, which
+   is enough when CoreAnimation falls back to its OpenGL ES renderer (it has no
+   Metal device on this kernel). dipper's `inject.c`, which also replaces
+   `CA::WindowServer::EAGLServer` vtable slots, was not imported; add it only if
+   the swizzle alone leaves CoreAnimation on the CPU path.
+
+`eagl.c` looks for a `RedwoodWaitsForGPU` property on `IOMobileFramebuffer`; the
+XZ3 framebuffer does not publish it, so `display_waits()` is false and the
+dylib does not wait for the display — harmless.
+
 
 ## Provenance and licences
 
