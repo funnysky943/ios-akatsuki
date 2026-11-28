@@ -85,17 +85,29 @@ Two Linux-only fixes are in the scripts, not in Mesa:
 
 ## Device test (user flashes manually)
 
-The working 16.7.16 root is already a raw image on the Windows drive:
-`/run/media/sky/Windows/fixed-backup.img` — a 16 GiB **case-sensitive HFS+**
-(`HFSX`) volume, 3.7 GiB free, `SystemVersion.plist` = 16.7.16 / 20H392. The
-48 GiB file length is the `userdata` partition size; the volume itself is the
-first 16 GiB. The sparse copy `~/ios-akatsuki/ios16-root-backup.simg` is the
-pristine backup (48 GiB raw, 31307 chunks); keep it as is.
+Use the raw test root `/home/sky/ios16-root-test.img`: a 48 GiB file (exactly the
+`userdata` partition size) holding a 16 GiB **case-sensitive HFS+** (`HFSX`)
+volume, 3.8 GiB free, `SystemVersion.plist` = 16.7.16 / 20H392. The volume is
+cleanly unmounted (`0x100` set in its volume-header attributes).
+
+`/run/media/sky/Windows/fixed-backup.img` is a live pull of the device's
+`userdata` and is **not** the target; it was not cleanly unmounted, so its
+journal is still pending. `/run/media/sky/Windows/ios16root.simg` is the same
+kind of pull as an Android sparse image (48 GiB raw, 12560748 blocks).
+
+A pull can be missing the HFS+ **alternate volume header** (Apple's HFS+ only
+uses it in fsck; Linux's hfsplus driver refuses to mount without it) and is
+larger than the volume it contains. `install-into-image.sh` handles both: it
+reads `blockSize * totalBlocks` from the primary header, copies the primary
+header to `volume_size - 1024` if that alternate header is zeroed, and mounts
+the loop device with `sizelimit=` set to the volume size. `fsck.hfsplus -f -y`
+on such an image also writes the alternate header and repairs the minor
+volume-header damage that the pull left behind.
 
 `install-into-image.sh` modifies a raw image, never the phone:
 
 ```sh
-sudo tools/redwood/install-into-image.sh /run/media/sky/Windows/fixed-backup.img
+sudo tools/redwood/install-into-image.sh /home/sky/ios16-root-test.img
 ```
 
 It installs:
@@ -114,11 +126,8 @@ proven fallback.
 Flash the modified raw image (fastboot accepts raw; no `simg2img` needed):
 
 ```sh
-fastboot flash userdata /run/media/sky/Windows/fixed-backup.img
+fastboot flash userdata /home/sky/ios16-root-test.img
 ```
-
-or sparsify it first if space allows (`img2simg` needs ~14 GiB free):
-`img2simg fixed-backup.img fixed-backup.simg`.
 
 Boot with `adreno=9 zap=1 gpuhold=1` (the GPU kernel bring-up). The probe must
 run as an ordinary daemon, not from `/sbin/launchd`, which has no GPU
