@@ -117,11 +117,30 @@ It installs:
 - `/usr/local/bin/gl_test`
 - `/System/Library/LaunchDaemons/org.redwood.gltest.plist`
 
-The plist goes to `/System/Library/LaunchDaemons`, not `/Library/LaunchDaemons`:
-this port carries no launchd patches, and stock launchd scans only the former
-(see `tools/install-daemons-systemdir.sh`). If that still does not run it,
-`tools/hijack-daemon.sh IMG com.apple.DumpPanic /usr/local/bin/gl_test` is the
-proven fallback.
+A job plist on disk is not enough. iOS 16's launchd does **not** scan
+`/System/Library/LaunchDaemons`: it loads the pre-built dictionary in
+`/System/Library/xpc/launchd.plist`, whose `LaunchDaemons` key maps every job
+plist path to its parsed contents. The boot arg `launchd_unsecure_cache=1`
+lets it use that file without the detached `.sig` (see `NOTES.md`, patch
+0039). A job that is not in that dictionary is never started — which is why
+`org.redwood.gltest.plist` never ran, even though it was in the image and in
+the on-device catalog.
+
+Two ways to get a job started:
+
+- add it to the dictionary with `tools/redwood/launchd-cache.py CACHE JOB.plist
+  PROGRAM`, or
+- repoint a job that is already in it, which is what this port does:
+
+```sh
+sudo tools/hijack-daemon.sh /home/sky/ios16-root-test.img com.apple.DumpPanic /usr/local/bin/gl_test
+```
+
+`hijack-daemon.sh` rewrites the plist file *and* that job's cache entry (and
+keeps `.orig` copies of both). `com.apple.DumpPanic` is a good target:
+`RunAtLoad`, no Mach service, no `_PanicOnCrash`, so losing the stock crash
+reporter costs nothing. `com.apple.BlueTool` does not work: it is an on-demand
+Mach service and launchd never runs it at boot.
 
 Flash the modified raw image (fastboot accepts raw; no `simg2img` needed):
 
