@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetAdrenoABI.h
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,241 @@
 +/*
 + * SweetAdreno630: IOKit ABI of the Heartwood Adreno 630 kernel driver (Poco F1).
 + *
@@ -234,11 +234,17 @@
 +#define SWEET_MSM_SUBMIT_BO_NO_IMPLICIT 0x0008
 +
 +#define SWEET_MSM_SUBMIT_NO_IMPLICIT    0x80000000u
++/*
++ * Linux carries the pipe id in the low bits of the submit flags and masks it
++ * off (MSM_PIPE_FLAGS) before validating; freedreno sets MSM_PIPE_3D0 (0x10)
++ * there, so the same mask is needed here or every submit is rejected.
++ */
++#define SWEET_MSM_PIPE_ID_MASK          0xffffu
 +
 +#endif /* SWEET_ADRENO_ABI_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetAdreno.cpp
-@@ -0,0 +1,949 @@
+@@ -0,0 +1,950 @@
 +/*
 + * SweetAdreno630: IOKit service and user client for the Adreno 630 of the Poco F1.
 + *
@@ -756,7 +762,8 @@
 +	if (r->nr_bos == 0 || r->nr_bos > SUBMIT_BOS_MAX || r->nr_cmds == 0 || r->nr_cmds > SUBMIT_CMDS_MAX) {
 +		return kIOReturnBadArgument;
 +	}
-+	if ((r->flags & ~SWEET_MSM_SUBMIT_NO_IMPLICIT) != 0 || r->nr_in_syncobjs != 0 || r->nr_out_syncobjs != 0 ||
++	if ((r->flags & ~(SWEET_MSM_SUBMIT_NO_IMPLICIT | SWEET_MSM_PIPE_ID_MASK)) != 0 ||
++	    r->nr_in_syncobjs != 0 || r->nr_out_syncobjs != 0 ||
 +	    r->in_syncobjs != 0 || r->out_syncobjs != 0 || (r->queueid >= QUEUE_IDS) ||
 +	    (r->queueid != 0 && !(fQueues & (1ull << r->queueid)))) {
 +		return kIOReturnUnsupported;
