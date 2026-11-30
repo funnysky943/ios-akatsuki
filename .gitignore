@@ -9,4 +9,6 @@ xnu/out/
 xnu/out-*/
 tools/redwood/build/
 tools/redwood/out/
+tools/metal/build/
+tools/metal/out/
 __pycache__/
