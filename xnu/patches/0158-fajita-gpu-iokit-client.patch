@@ -244,7 +244,7 @@
 +#endif /* SWEET_ADRENO_ABI_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetAdreno.cpp
-@@ -0,0 +1,950 @@
+@@ -0,0 +1,960 @@
 +/*
 + * SweetAdreno630: IOKit service and user client for the Adreno 630 of the Poco F1.
 + *
