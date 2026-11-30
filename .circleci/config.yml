@@ -1,3 +1,7 @@
+# CircleCI build of the same kernel .github/workflows/xnu.yml builds: xnu-8796.141.3
+# (macOS 13.5) with xnu/patches applied by blacktop/darwin-xnu-build. The kernel is
+# stored as the `out/` artifact. No branch filters: trigger it on any branch, including
+# akatsuki-dipper, from the CircleCI dashboard ("Trigger Pipeline").
 version: 2.1
 
 jobs:
@@ -16,6 +20,10 @@ jobs:
       - run:
           name: Validate patch hunk counts
           command: python3 tools/check-hunk-counts.py xnu/patches
+      - run:
+          name: Redirect BearSSL to GitHub mirror
+          command: |
+            git config --global url."https://github.com/AmanoTeam/BearSSL.git".insteadOf "https://www.bearssl.org/git/BearSSL"
       - run:
           name: Fetch build script
           command: |
@@ -38,6 +46,7 @@ jobs:
       - run:
           name: Build
           command: |
+            set -o pipefail
             cd dxb
             export MAKEFLAGS="-k"
             bash build.sh 2>&1 | tee ../build.log
