@@ -430,7 +430,14 @@
 +	}
 +	fTask = owningTask;
 +	fGems = (struct sweet_gem *)IOMallocZeroData(sizeof(struct sweet_gem) * GEM_MAX);
-+	return fGems != NULL;
++	if (fGems != NULL) {
++		IOLockLock(gAdrenoLock);
++		gAdrenoClients++;
++		IOLockUnlock(gAdrenoLock);
++		IOLog("SWEET GPU: client opened (total %u)\n", gAdrenoClients);
++		return true;
++	}
++	return false;
 +}
 +
 +void
@@ -457,8 +464,11 @@
 +			}
 +		}
 +	}
++	if (gAdrenoClients > 0) {
++		gAdrenoClients--;
++		IOLog("SWEET GPU: client closed (remaining %u)\n", gAdrenoClients);
++	}
 +	IOLockUnlock(gAdrenoLock);
-+	terminate();
 +	return kIOReturnSuccess;
 +}
 +
