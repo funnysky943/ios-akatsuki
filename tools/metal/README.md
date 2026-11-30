@@ -47,6 +47,28 @@ PrincipalClass must match those two strings exactly, because Metal composes
 first-boot LaunchServices seeding stalls when it is present from boot on the fajita port. It
 is worth trying on the XZ3 with the real device if SpringBoard stalls.
 
+## Boot image
+
+The kernel is the `xnu-kernel` artifact from `.github/workflows/xnu.yml`. The payload carries
+the four GPU blobs, in the order the kernel reads them (`sweetfw0`..`sweetfw3`):
+
+```sh
+python3 ~/ios-akatsuki/ios-sweet-rebuild/tools/mkpayload.py \
+    kernel.development.sweet akatsuki-gpu-lowmem.adt payload.bin \
+    --blob ~/gpu-fw/a630_gmu.bin --blob ~/gpu-fw/gmem.bin \
+    --blob ~/gpu-fw/arena.bin --blob ~/gpu-fw/pte.bin \
+    --cmdline 'debug=0xc -noprogress nointr_consio=1 rd=ufsroot0 ufsroot=userdata ufsrw=1 rootrw=1 launchd_unsecure_cache=1 unentitled_ios_sim_launch=1 ignition_level=1 sweetts=2 vig0reprogram=1 sweetfb_native=1 adreno=9 zap=1 gpuhold=1'
+cd ~/ios-akatsuki/ios-sweet-rebuild && bash shim/build.sh payload.bin
+```
+
+`mkpayload.py` appends each blob's physical address to the command line, so the address is
+whatever the ADT's `dram-base` makes it. **Use a low-DRAM ADT** (`dram-base 0xb0000000`,
+`dram-size 0x4cf00000`, `pram` at `0xfcf00000`) with the native 1440x2880 `sweet-fbcon`: with
+it the four blobs land at `0xb24e4000`, `0xb24ec000`, `0xb2520000`, `0xb6520000`, which is
+exactly the layout of the last working GPU boot (`ring-gltest2.txt`). `shim/out/akatsuki.adt`
+is the same tree with `--highmem` (`dram-base 0x100000000`), which puts the blobs above 4 GB;
+patch `0131` describes that placement, but no GPU boot has been made with it yet.
+
 ## How the ABI was checked
 
 - `sweet_gpu_surface_bo` is 48 bytes (`surface_id`, `handle`, `size`, `iova`, then five
