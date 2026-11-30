@@ -1,0 +1,111 @@
+diff -ruN a/components/metal/src/metal_driver.m b/components/metal/src/metal_driver.m
+--- a/components/metal/src/metal_driver.m	2026-11-30 17:26:20.213911798 +0000
++++ b/components/metal/src/metal_driver.m	2026-11-30 17:31:52.537366273 +0000
+@@ -786,7 +786,7 @@
+ 		return mesa.handle != NULL;
+ 	}
+ 	tried = true;
+-	mesa.handle = dlopen("/hakios/lib/libhakios-air.dylib", RTLD_NOW);
++	mesa.handle = dlopen("/redwood/lib/libredwood-air.dylib", RTLD_NOW);
+ 	if (mesa.handle == NULL) {
+ 		rw_print("no compiler library: %s\n", dlerror());
+ 		return false;
+@@ -1792,15 +1792,15 @@
+ 	/* The gpu this driver would actually drive. Not fatal if it is absent: the port
+ 	 * starts the Adreno only with the boot argument gpu=1, and a device object that
+ 	 * cannot allocate is still the thing under test until the resource layer exists. */
+-	io_service_t gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
++	io_service_t gpu = IOServiceGetMatchingService(0, IOServiceMatching("SweetAdreno630"));
+ 
+ 	_gpu = IO_OBJECT_NULL;
+ 	if (gpu == IO_OBJECT_NULL) {
+-		rw_print("no HakiosGPU service (the gpu was not started)\n");
++		rw_print("no SweetAdreno630 service (the gpu was not started)\n");
+ 	} else {
+ 		kern_return_t kr = IOServiceOpen(gpu, mach_task_self(), 0, &_gpu);
+ 
+-		rw_print("HakiosGPU client %s (%#x)\n",
++		rw_print("SweetAdreno630 client %s (%#x)\n",
+ 		         kr == KERN_SUCCESS ? "opened" : "refused", kr);
+ 		IOObjectRelease(gpu);
+ 	}
+@@ -2870,8 +2870,10 @@
+ 
+ 		memset(&si, 0, sizeof(si));
+ 		for (unsigned i = 0; i < 31; i++) {
+-			MTLAttributeDescriptor *a = [[sid attributes] objectAtIndexedSubscript:i];
+-			MTLBufferLayoutDescriptor *l = [[sid layouts] objectAtIndexedSubscript:i];
++			MTLAttributeDescriptor *a = (MTLAttributeDescriptor *)
++			    [[sid attributes] objectAtIndexedSubscript:i];
++			MTLBufferLayoutDescriptor *l = (MTLBufferLayoutDescriptor *)
++			    [[sid layouts] objectAtIndexedSubscript:i];
+ 
+ 			si.attribute[i].format = (unsigned)[a format];
+ 			si.attribute[i].offset = (unsigned)[a offset];
+@@ -3251,6 +3253,7 @@
+ 
+ /* Mesa's renderer names for the chips this port has run on; any other is named by its number */
+ static const struct { uint32_t chip; const char *name; } known_chips[] = {
++	{ 0x06030001, "Adreno 630" },           /* SDM845 (Xperia XZ3): the SweetAdreno630 ABI */
+ 	{ 0x06030500, "Adreno 7c+ Gen 3" },     /* SM7325: docs/air.md */
+ 	{ 0x06060010, "Adreno 642" },           /* SM7350: the kernel's GPU profile */
+ };
+diff -ruN a/userland/userland/src/board/drawable.h b/userland/userland/src/board/drawable.h
+--- a/userland/userland/src/board/drawable.h	2026-11-30 17:26:20.227340482 +0000
++++ b/userland/userland/src/board/drawable.h	2026-11-30 17:26:20.243620984 +0000
+@@ -48,6 +48,7 @@
+ 	uint32_t surface;                 /* the IOSurface's ID, which is what the kernel looks up */
+ 	uint32_t handle;                  /* in: RWD_DESCRIBE or 0; out: the GPU buffer, 1-based */
+ 	uint64_t size;                    /* out: how big that buffer is, in whole pages */
++	uint64_t iova;                    /* out: the GPU address of the buffer (sweet_gpu_surface_bo) */
+ 	uint32_t offset, rowBytes;        /* out: where the pixels start in it, and a row's length */
+ 	uint32_t width, height;           /* out: and what they are -- read back, not assumed, */
+ 	uint32_t pixelFormat, planes;     /* because MiniIOSurface substitutes some formats */
+diff -ruN a/userland/userland/src/drawable.m b/userland/userland/src/drawable.m
+--- a/userland/userland/src/drawable.m	2026-11-30 17:26:20.227959277 +0000
++++ b/userland/userland/src/drawable.m	2026-11-30 17:26:20.243986394 +0000
+@@ -79,7 +79,7 @@
+  * kDrmGemClose is Linux's. Repeated here rather than shared for the reason the structs are
+  * repeated, and it is two lines.
+  */
+-#define RWD_REQUEST_SURFACE   0x7e
++#define RWD_REQUEST_SURFACE   0x71
+ #define RWD_REQUEST_GEM_CLOSE 0x09
+ 
+ /* A sentence into a caller's buffer, once, with no dependency on the caller having one. */
+@@ -99,7 +99,7 @@
+ int
+ rwd_gpu_open(io_connect_t *connection, char *why, size_t why_size)
+ {
+-	io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
++	io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching("SweetAdreno630"));
+ 	kern_return_t result;
+ 
+ 	if (connection == NULL) {
+@@ -116,7 +116,7 @@
+ 	IOObjectRelease(service);
+ 	if (result != KERN_SUCCESS) {
+ 		*connection = 0;
+-		rwd_say(why, why_size, "HakiosGPU refused a user client: %#x", result);
++		rwd_say(why, why_size, "SweetAdreno630 refused a user client: %#x", result);
+ 		return -1;
+ 	}
+ 	return 0;
+@@ -176,7 +176,7 @@
+ 	kern_return_t result;
+ 
+ 	if (connection == 0) {
+-		rwd_say(why, why_size, "no connection to HakiosGPU to %s a surface with", what);
++		rwd_say(why, why_size, "no connection to SweetAdreno630 to %s a surface with", what);
+ 		return -1;
+ 	}
+ 	result = IOConnectCallStructMethod(connection, RWD_REQUEST_SURFACE, surface,
+@@ -582,7 +582,7 @@
+ 	}
+ 	connection = rwd_shared_connection();
+ 	if (connection == 0) {
+-		rwd_say(why, why_size, "no connection to HakiosGPU: this kernel was booted "
++		rwd_say(why, why_size, "no connection to SweetAdreno630: this kernel was booted "
+ 		    "without gpu=1, so a surface's memory cannot be given to the GPU");
+ 		return NULL;
+ 	}

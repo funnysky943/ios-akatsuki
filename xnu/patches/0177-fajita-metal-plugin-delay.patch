@@ -33,8 +33,8 @@
 +{
 +	uint32_t realPlugin = 0;
 +	(void)PE_parse_boot_argn("metalplugin", &realPlugin, sizeof(realPlugin));
-+	const char *pluginName = realPlugin ? "SweetBGMTL" : "SweetMetalProbe";
-+	const char *pluginClass = realPlugin ? "BGMTLDevice" : "SweetMetalDevice";
++	const char *pluginName = realPlugin == 2 ? "HakiosMetal" : realPlugin ? "SweetBGMTL" : "SweetMetalProbe";
++	const char *pluginClass = realPlugin == 2 ? "HakiosMetalDevice" : realPlugin ? "BGMTLDevice" : "SweetMetalDevice";
 +	bool named = accel->setProperty("MetalPluginName", pluginName) &&
 +	    accel->setProperty("MetalPluginClassName", pluginClass);
 +
@@ -63,14 +63,15 @@
  OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
  
  class IOMobileFramebufferUserClient : public IOUserClient {
-@@ -233,20 +273,32 @@
- 		 * and the default keeps the stub that declines. Both bundles live in
+@@ -233,21 +273,33 @@
+ 		 * metalplugin=2 names HakiosMetal/HakiosMetalDevice (this port's A630 driver),
+ 		 * and the default keeps the stub that declines. Every bundle lives in
  		 * /System/Library/Extensions, so backing out a misbehaving device is a boot_a flash.
  		 */
 -		uint32_t realPlugin = 0;
 -		(void)PE_parse_boot_argn("metalplugin", &realPlugin, sizeof(realPlugin));
--		const char *pluginName = realPlugin ? "SweetBGMTL" : "SweetMetalProbe";
--		const char *pluginClass = realPlugin ? "BGMTLDevice" : "SweetMetalDevice";
+-		const char *pluginName = realPlugin == 2 ? "HakiosMetal" : realPlugin ? "SweetBGMTL" : "SweetMetalProbe";
+-		const char *pluginClass = realPlugin == 2 ? "HakiosMetalDevice" : realPlugin ? "BGMTLDevice" : "SweetMetalDevice";
 -		bool named = accel->setProperty("MetalPluginName", pluginName) &&
 -		    accel->setProperty("MetalPluginClassName", pluginClass);
 -		accel->setName("sgx");

@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -227,13 +227,23 @@
+@@ -227,13 +227,24 @@
  		 * or MetalPluginClassName) to -initWithAcceleratorPort:. Until this
  		 * patch the service had no name, so Metal found it and passed it over.
  		 */
@@ -9,13 +9,14 @@
 +		/*
 +		 * Which plugin Metal loads is a boot argument, not a build: metalplugin=1 names the real
 +		 * one, SweetBGMTL - Chlorophyll's BGMTLDevice over libbgair, which opens this port's GPU -
-+		 * and the default keeps the stub that declines. Both bundles live in
++		 * metalplugin=2 names HakiosMetal/HakiosMetalDevice (this port's A630 driver),
++		 * and the default keeps the stub that declines. Every bundle lives in
 +		 * /System/Library/Extensions, so backing out a misbehaving device is a boot_a flash.
 +		 */
 +		uint32_t realPlugin = 0;
 +		(void)PE_parse_boot_argn("metalplugin", &realPlugin, sizeof(realPlugin));
-+		const char *pluginName = realPlugin ? "SweetBGMTL" : "SweetMetalProbe";
-+		const char *pluginClass = realPlugin ? "BGMTLDevice" : "SweetMetalDevice";
++		const char *pluginName = realPlugin == 2 ? "HakiosMetal" : realPlugin ? "SweetBGMTL" : "SweetMetalProbe";
++		const char *pluginClass = realPlugin == 2 ? "HakiosMetalDevice" : realPlugin ? "BGMTLDevice" : "SweetMetalDevice";
 +		bool named = accel->setProperty("MetalPluginName", pluginName) &&
 +		    accel->setProperty("MetalPluginClassName", pluginClass);
  		accel->setName("sgx");
