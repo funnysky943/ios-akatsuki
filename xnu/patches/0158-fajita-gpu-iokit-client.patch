@@ -299,6 +299,7 @@
 +bool sweet_gpu_fence_done(uint32_t fence);
 +uint32_t sweet_gpu_fence_last(void);
 +void sweet_gpu_mark_lost(void);
+void sweet_gpu_reset_lost(void);
 +void sweet_gpu_report(const char *why);
 +void SweetAdrenoPublish(void);
 +}
@@ -467,6 +468,9 @@
 +	if (gAdrenoClients > 0) {
 +		gAdrenoClients--;
 +		IOLog("SWEET GPU: client closed (remaining %u)\n", gAdrenoClients);
++	}
++	if (gAdrenoClients == 0) {
++		sweet_gpu_reset_lost();
 +	}
 +	IOLockUnlock(gAdrenoLock);
 +	return kIOReturnSuccess;

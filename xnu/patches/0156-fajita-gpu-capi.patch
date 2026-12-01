@@ -214,6 +214,14 @@
 +	printf("SWEET GPU: marked lost: %s\n", why ? why : "unspecified");
 +}
 +
++
++static void
++sweet_gpu_reset_lost(void)
++{
++	gpu_lost = false;
++	printf("SWEET GPU: reset lost flag\n");
++}
++
 +static void
 +sweet_gpu_report(void)
 +{
