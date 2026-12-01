@@ -51,21 +51,28 @@ jobs:
             export MAKEFLAGS="-k"
             bash build.sh 2>&1 | tee ../build.log
       - run:
-          name: Check skipped patches (warn only)
+          name: Check skipped patches
           command: |
+            # A skipped patch breaks every later patch that edits the same region
+            # (0157 was skipped once and took the whole exported sweet_gpu C
+            # surface with it, failing the link on _sweet_gpu_*). Every patch we
+            # ship must apply: dxb's own patches are not in xnu/patches.
             if [ -f build.log ]; then
-              # Only fail if OUR core patches are skipped (0156, 0158)
-              # Many fajita patches are already upstream in darwin-xnu-build and are expected to skip
-              skipped_core=$(grep -E 'Skipping patch .*/patches/(0156|0158)-' build.log || true)
-              if [ -n "$skipped_core" ]; then
-                echo "ERROR: core patches were skipped:"
-                echo "$skipped_core"
+              grep -o 'Skipping patch [^ ]*' build.log | sed 's|.*/||' | sort -u > /tmp/skipped.txt || true
+              failed=0
+              for p in xnu/patches/*.patch; do
+                name=$(basename "$p")
+                if grep -qxF "$name" /tmp/skipped.txt; then
+                  echo "ERROR: patch was skipped: $name"
+                  grep -F "patches/$name" build.log | head -3
+                  failed=1
+                fi
+              done
+              if [ "$failed" -ne 0 ]; then
                 exit 1
               fi
-              # Log all skipped patches for visibility but don't fail
-              grep -E 'Skipping patch .*/patches/0[0-9]{3}-' build.log | head -20 || true
+              echo "all patches from xnu/patches applied"
             fi
-            echo "skipped patches check passed (only core patches 0156/0158 are required)"
           when: always
       - store_artifacts:
           path: build.log

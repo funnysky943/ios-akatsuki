@@ -1,0 +1,17 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2370,6 +2370,14 @@
+ 	gpu_lost = true;
+ }
+ 
++/* The flag says this client was cut off after a fence did not come back, not that
++ * the GPU is gone for good. A client that comes later gets a fresh attempt. */
++void
++sweet_gpu_reset_lost(void)
++{
++	gpu_lost = false;
++}
++
+ void
+ sweet_gpu_report(const char *why)
+ {

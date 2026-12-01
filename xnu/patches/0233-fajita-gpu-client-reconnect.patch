@@ -1,0 +1,57 @@
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -57,6 +57,7 @@
+ bool sweet_gpu_fence_done(uint32_t fence);
+ uint32_t sweet_gpu_fence_last(void);
+ void sweet_gpu_mark_lost(void);
++void sweet_gpu_reset_lost(void);
+ /* bsd/dev/sweet_gpu.c: CP state when a client fence never came back. */
+ void sweet_gpu_dump_cp_state(const char *why);
+ void sweet_gpu_report(const char *why);
+@@ -190,12 +191,30 @@
+ 	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+ 		return false;
+ 	}
+-	if (!sweet_gpu_ready() || gAdrenoLock == NULL) {
++	if (gAdrenoLock == NULL) {
++		return false;
++	}
++	if (!sweet_gpu_ready()) {
++		/* A previous client may have been cut off by a fence timeout. The flag
++		 * is about that client, not about the GPU being gone; clear it so a
++		 * restarted process (backboardd) can open the device again. */
++		sweet_gpu_reset_lost();
++		IOLog("SWEET GPU: cleared lost flag for a new client\n");
++	}
++	if (!sweet_gpu_ready()) {
+ 		return false;
+ 	}
+ 	fTask = owningTask;
+ 	fGems = (struct sweet_gem *)IOMallocZeroData(sizeof(struct sweet_gem) * GEM_MAX);
+-	return fGems != NULL;
++	if (fGems == NULL) {
++		return false;
++	}
++	IOLockLock(gAdrenoLock);
++	gAdrenoClients++;
++	uint32_t total = gAdrenoClients;
++	IOLockUnlock(gAdrenoLock);
++	IOLog("SWEET GPU: client opened (total %u)\n", total);
++	return true;
+ }
+ 
+ void
+@@ -221,6 +240,13 @@
+ 				}
+ 			}
+ 		}
++		if (gAdrenoClients > 0) {
++			gAdrenoClients--;
++		}
++		IOLog("SWEET GPU: client closed (remaining %u)\n", gAdrenoClients);
++		if (gAdrenoClients == 0) {
++			sweet_gpu_reset_lost();
++		}
+ 	}
+ 	IOLockUnlock(gAdrenoLock);
+ 	terminate();

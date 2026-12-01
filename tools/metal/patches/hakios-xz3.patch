@@ -1,7 +1,26 @@
-diff -ruN a/components/metal/src/metal_driver.m b/components/metal/src/metal_driver.m
---- a/components/metal/src/metal_driver.m	2026-11-30 17:26:20.213911798 +0000
-+++ b/components/metal/src/metal_driver.m	2026-11-30 17:31:52.537366273 +0000
-@@ -786,7 +786,7 @@
+diff --git a/components/metal/src/metal_driver.m b/components/metal/src/metal_driver.m
+index 5e1f958..e9b7a54 100644
+--- a/components/metal/src/metal_driver.m
++++ b/components/metal/src/metal_driver.m
+@@ -24,7 +24,7 @@
+  *     copying 337 signatures we do not implement, and the only thing the two assertions in
+  *     MTLAddDevice read is conformsToProtocol:. One call says the same thing truthfully.
+  *     MTLDeviceSPI adopts MTLDevice, so one declaration satisfies both.
+- *   - -initWithAcceleratorPort: opens this port's OWN gpu service, `HakiosGPU`, the way
++ *   - -initWithAcceleratorPort: opens this port's OWN gpu service, `SweetAdreno630`, the way
+  *     Mesa's shim does (tools/mesa/darwin-drm/darwin_drm.c: IOServiceOpen with type 0,
+  *     then msm-shaped requests through IOConnectCallStructMethod). That is the road the
+  *     resource layer will take, and it already carries Mesa's own dispatches today. The
+@@ -48,7 +48,7 @@
+  * those bytes were checked against our own AIR reader over all eleven functions of
+  * AV1SW.metallib -- same lengths, same checksums (docs/metal.md 10.12). The front end that
+  * reads them lives in Mesa, so the compiling and the dispatching are asked of
+- * /hakios/lib/libhakios-air.dylib through the contract in tools/mesa/air/air_metal.h.
++ * /redwood/lib/libredwood-air.dylib through the contract in tools/mesa/air/air_metal.h.
+  *
+  * That library is loaded with dlopen rather than linked, for a measured reason: the device
+  * object must exist even when there is no GPU. The port starts the Adreno only with the
+@@ -786,7 +786,7 @@ mesa_available(void)
  		return mesa.handle != NULL;
  	}
  	tried = true;
@@ -10,7 +29,7 @@ diff -ruN a/components/metal/src/metal_driver.m b/components/metal/src/metal_dri
  	if (mesa.handle == NULL) {
  		rw_print("no compiler library: %s\n", dlerror());
  		return false;
-@@ -1792,15 +1792,15 @@
+@@ -1792,15 +1792,15 @@ rw_metal_wanted_here(void)
  	/* The gpu this driver would actually drive. Not fatal if it is absent: the port
  	 * starts the Adreno only with the boot argument gpu=1, and a device object that
  	 * cannot allocate is still the thing under test until the resource layer exists. */
@@ -29,7 +48,7 @@ diff -ruN a/components/metal/src/metal_driver.m b/components/metal/src/metal_dri
  		         kr == KERN_SUCCESS ? "opened" : "refused", kr);
  		IOObjectRelease(gpu);
  	}
-@@ -2870,8 +2870,10 @@
+@@ -2870,8 +2870,10 @@ static NSData *rw_function_air(id function);
  
  		memset(&si, 0, sizeof(si));
  		for (unsigned i = 0; i < 31; i++) {
@@ -42,7 +61,7 @@ diff -ruN a/components/metal/src/metal_driver.m b/components/metal/src/metal_dri
  
  			si.attribute[i].format = (unsigned)[a format];
  			si.attribute[i].offset = (unsigned)[a offset];
-@@ -3251,6 +3253,7 @@
+@@ -3251,6 +3253,7 @@ static NSData *rw_function_air(id function);
  
  /* Mesa's renderer names for the chips this port has run on; any other is named by its number */
  static const struct { uint32_t chip; const char *name; } known_chips[] = {
@@ -50,10 +69,20 @@ diff -ruN a/components/metal/src/metal_driver.m b/components/metal/src/metal_dri
  	{ 0x06030500, "Adreno 7c+ Gen 3" },     /* SM7325: docs/air.md */
  	{ 0x06060010, "Adreno 642" },           /* SM7350: the kernel's GPU profile */
  };
-diff -ruN a/userland/userland/src/board/drawable.h b/userland/userland/src/board/drawable.h
---- a/userland/userland/src/board/drawable.h	2026-11-30 17:26:20.227340482 +0000
-+++ b/userland/userland/src/board/drawable.h	2026-11-30 17:26:20.243620984 +0000
-@@ -48,6 +48,7 @@
+@@ -3806,7 +3809,7 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
+ /*
+  * And the other way: what the GPU drew into the copy, written to the surface it is a copy of. Without
+  * it a pass that renders into a surface the GPU could not take drew into this driver's copy alone --
+- * under QEMU, with no HakiosGPU to give a surface's memory to, that is every surface, the display's
++ * under QEMU, with no SweetAdreno630 to give a surface's memory to, that is every surface, the display's
+  * own included, and not one frame CoreAnimation drew through Metal reached the screen. Called by the
+  * command buffer once its work has finished, for each copy it drew or blitted into. The surface's
+  * new seed and contents are taken as the copy's, so the copy is not taken back in again.
+diff --git a/userland/userland/src/board/drawable.h b/userland/userland/src/board/drawable.h
+index ead3876..99159c6 100644
+--- a/userland/userland/src/board/drawable.h
++++ b/userland/userland/src/board/drawable.h
+@@ -48,6 +48,7 @@ struct rwd_surface {
  	uint32_t surface;                 /* the IOSurface's ID, which is what the kernel looks up */
  	uint32_t handle;                  /* in: RWD_DESCRIBE or 0; out: the GPU buffer, 1-based */
  	uint64_t size;                    /* out: how big that buffer is, in whole pages */
@@ -61,9 +90,19 @@ diff -ruN a/userland/userland/src/board/drawable.h b/userland/userland/src/board
  	uint32_t offset, rowBytes;        /* out: where the pixels start in it, and a row's length */
  	uint32_t width, height;           /* out: and what they are -- read back, not assumed, */
  	uint32_t pixelFormat, planes;     /* because MiniIOSurface substitutes some formats */
-diff -ruN a/userland/userland/src/drawable.m b/userland/userland/src/drawable.m
---- a/userland/userland/src/drawable.m	2026-11-30 17:26:20.227959277 +0000
-+++ b/userland/userland/src/drawable.m	2026-11-30 17:26:20.243986394 +0000
+diff --git a/userland/userland/src/drawable.m b/userland/userland/src/drawable.m
+index 13f54e6..5149d9e 100644
+--- a/userland/userland/src/drawable.m
++++ b/userland/userland/src/drawable.m
+@@ -39,7 +39,7 @@
+  *
+  * HOW THE MEMORY GETS HERE. Four layers, and all four now exist:
+  *
+- *   the kernel     kHakiosSurface (0x7e) turns an IOSurface into a GPU buffer and reports
++ *   the kernel     kHakiosSurface (0x71) turns an IOSurface into a GPU buffer and reports
+  *                  its size, offset, row length and geometry (BoardGPU.cpp:821)
+  *   the DRM shim   drmPrimeFDToHandle(fd, surface_id, &handle) -- the ID goes where Linux
+  *                  puts a dmabuf descriptor (../components/metal/tools/mesa/darwin-drm/darwin_drm.c:189)
 @@ -79,7 +79,7 @@
   * kDrmGemClose is Linux's. Repeated here rather than shared for the reason the structs are
   * repeated, and it is two lines.
@@ -73,7 +112,7 @@ diff -ruN a/userland/userland/src/drawable.m b/userland/userland/src/drawable.m
  #define RWD_REQUEST_GEM_CLOSE 0x09
  
  /* A sentence into a caller's buffer, once, with no dependency on the caller having one. */
-@@ -99,7 +99,7 @@
+@@ -99,7 +99,7 @@ rwd_say(char *why, size_t why_size, const char *format, ...)
  int
  rwd_gpu_open(io_connect_t *connection, char *why, size_t why_size)
  {
@@ -82,7 +121,16 @@ diff -ruN a/userland/userland/src/drawable.m b/userland/userland/src/drawable.m
  	kern_return_t result;
  
  	if (connection == NULL) {
-@@ -116,7 +116,7 @@
+@@ -108,7 +108,7 @@ rwd_gpu_open(io_connect_t *connection, char *why, size_t why_size)
+ 	}
+ 	*connection = 0;
+ 	if (service == IO_OBJECT_NULL) {
+-		rwd_say(why, why_size, "no HakiosGPU service: this kernel was booted without "
++		rwd_say(why, why_size, "no SweetAdreno630 service: this kernel was booted without "
+ 		    "gpu=1, so there is no GPU to give a surface to");
+ 		return -1;
+ 	}
+@@ -116,7 +116,7 @@ rwd_gpu_open(io_connect_t *connection, char *why, size_t why_size)
  	IOObjectRelease(service);
  	if (result != KERN_SUCCESS) {
  		*connection = 0;
@@ -91,7 +139,16 @@ diff -ruN a/userland/userland/src/drawable.m b/userland/userland/src/drawable.m
  		return -1;
  	}
  	return 0;
-@@ -176,7 +176,7 @@
+@@ -135,7 +135,7 @@ rwd_gpu_close(io_connect_t connection)
+  *
+  * This is not a convenience, it is the buffer's lifetime. A buffer made by kHakiosSurface
+  * belongs to the user client that asked for it, and IOSurfaceRootUserClient's and
+- * HakiosGPUUserClient's clientClose free what their client held -- so a connection closed
++ * SweetAdreno630UserClient's clientClose free what their client held -- so a connection closed
+  * while a texture still refers to its buffer takes the texture's memory with it. One
+  * connection for the process, kept for as long as the process has textures, is the only
+  * lifetime that is right, and it costs one Mach port.
+@@ -176,7 +176,7 @@ rwd_surface_call(io_connect_t connection, struct rwd_surface *surface, const cha
  	kern_return_t result;
  
  	if (connection == 0) {
@@ -100,7 +157,16 @@ diff -ruN a/userland/userland/src/drawable.m b/userland/userland/src/drawable.m
  		return -1;
  	}
  	result = IOConnectCallStructMethod(connection, RWD_REQUEST_SURFACE, surface,
-@@ -582,7 +582,7 @@
+@@ -519,7 +519,7 @@ rwd_import(void)
+ 	static dispatch_once_t looked;
+ 
+ 	dispatch_once(&looked, ^{
+-		void *library = dlopen("/hakios/lib/libhakios-air.dylib", RTLD_NOW | RTLD_NOLOAD);
++		void *library = dlopen("/redwood/lib/libredwood-air.dylib", RTLD_NOW | RTLD_NOLOAD);
+ 
+ 		if (library != NULL) {
+ 			*(void **)&import = dlsym(library, "rwa_texture_from_surface");
+@@ -582,7 +582,7 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
  	}
  	connection = rwd_shared_connection();
  	if (connection == 0) {
