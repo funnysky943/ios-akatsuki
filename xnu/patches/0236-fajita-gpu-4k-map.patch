@@ -1,0 +1,98 @@
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -389,7 +389,15 @@
+ 	}
+ 	bool ok = true;
+ 	uint64_t mapped = 0;
+-	for (; mapped < size && ok; mapped += PAGE_SIZE) {
++	/*
++	 * fajita: the GPU's SMMU tables are 4 KB granule - sweet_gpu_vm_map() installs exactly one 4 KB PTE -
++	 * while the kernel's PAGE_SIZE is 16 KB on a device with more than 1 GB of RAM. Stepping by PAGE_SIZE
++	 * therefore mapped only the first 4 KB of each 16 KB and left 12 KB holes in every client BO, which a
++	 * consistency check that also stepped by PAGE_SIZE could not see. That is why a command buffer could
++	 * be fetched while a buffer at offset 0x1600 inside the same 4 MiB BO was an SMMU translation fault.
++	 * Step by the GPU page, and accept any 4 KB aligned physical address.
++	 */
++	for (; mapped < size && ok; mapped += 0x1000) {
+ 		uint64_t pa;
+ 		if (slot->pa != 0) {
+ 			/* GEM_NEW: the arena address is already known, no descriptor walk needed. */
+@@ -398,16 +406,16 @@
+ 			IOByteCount length = 0;
+ 			pa = (uint64_t)slot->md->getPhysicalSegment(mapped, &length, kIOMemoryMapperNone);
+ 		}
+-		ok = pa != 0 && (pa & (PAGE_SIZE - 1)) == 0 && sweet_gpu_vm_map(iova + mapped, pa, ro);
++		ok = pa != 0 && (pa & 0xfff) == 0 && sweet_gpu_vm_map(iova + mapped, pa, ro);
+ 		if (!ok) {
+ 			IOLog("SWEET GPU: mapGem page %llu of %llu failed: iova %#llx pa %#llx\n",
+-			    mapped / PAGE_SIZE, size / PAGE_SIZE, iova, pa);
++			    mapped / 0x1000, size / 0x1000, iova, pa);
+ 		}
+ 	}
+ 	if (!ok) {
+ 		sweet_gpu_vm_unmap(iova, mapped);
+ 		sweet_gpu_iova_free(iova, taken);
+-		IOLog("SWEET GPU: cannot map %llu bytes into the GPU address space (page %llu)\n", size, mapped / PAGE_SIZE);
++		IOLog("SWEET GPU: cannot map %llu bytes into the GPU address space (page %llu)\n", size, mapped / 0x1000);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	slot->iova = iova;
+@@ -513,7 +521,8 @@
+ 				uint64_t old = g->iova, oldLen = g->vaLen, newIova = r->value;
+ 				bool ok = true;
+ 				uint64_t mapped = 0;
+-				for (; mapped < g->size && ok; mapped += PAGE_SIZE) {
++				/* Same 4 KB GPU granule as mapGem(): PAGE_SIZE is 16 KB here. */
++				for (; mapped < g->size && ok; mapped += 0x1000) {
+ 					IOByteCount length = 0;
+ 					addr64_t pa = g->md->getPhysicalSegment(mapped, &length, kIOMemoryMapperNone);
+ 					ok = pa != 0 && sweet_gpu_vm_map(newIova + mapped, pa, (g->flags & SWEET_MSM_BO_GPU_READONLY) != 0);
+@@ -682,13 +691,24 @@
+ 		 */
+ 		{
+ 			int check = 0;
++			static int checked;
+ 
+-			if (PE_parse_boot_argn("iovacheck", &check, sizeof(check)) && check != 0) {
++			/*
++			 * Only the first few submissions: one line per BO per submit would flood the ring once
++			 * CoreAnimation is running, and the first real submission is the one that faulted.
++			 * Print a single summary when there are no holes and a line for every BO that has one.
++			 */
++			if (checked < 16 && PE_parse_boot_argn("iovacheck", &check, sizeof(check)) && check != 0) {
++				uint64_t pages = 0, total_holes = 0;
++
++				checked++;
+ 				for (uint32_t i = 0; i < r->nr_bos; i++) {
+ 					struct sweet_gem *g = objs[i];
+ 					uint64_t holes = 0, first_hole = 0;
+ 
+-					for (uint64_t o = 0; o < g->size; o += PAGE_SIZE) {
++					/* Check at the GPU's 4 KB granule, not PAGE_SIZE: holes in sub-pages matter. */
++					for (uint64_t o = 0; o < g->size; o += 0x1000) {
++						pages++;
+ 						if (sweet_gpu_pte_read(g->iova + o) == 0) {
+ 							if (holes == 0) {
+ 								first_hole = g->iova + o;
+@@ -696,16 +716,15 @@
+ 							holes++;
+ 						}
+ 					}
+-					if (holes == 0) {
+-						IOLog("SWEET ADRENO: bo %u iova %#llx size %llu ok pte0 %#llx\n", i,
+-						    (unsigned long long)g->iova, (unsigned long long)g->size,
+-						    (unsigned long long)sweet_gpu_pte_read(g->iova));
+-					} else {
+-						IOLog("SWEET ADRENO: bo %u iova %#llx size %llu HOLES %llu first %#llx\n", i,
++					total_holes += holes;
++					if (holes != 0) {
++						IOLog("SWEET ADRENO: iovacheck bo %u iova %#llx size %llu HOLES %llu first %#llx\n", i,
+ 						    (unsigned long long)g->iova, (unsigned long long)g->size,
+ 						    (unsigned long long)holes, (unsigned long long)first_hole);
+ 					}
+ 				}
++				IOLog("SWEET ADRENO: iovacheck submit %d: %u bos, %llu pages, %llu holes\n",
++				    checked, r->nr_bos, (unsigned long long)pages, (unsigned long long)total_holes);
+ 			}
+ 		}
+ 		/* validated: patch, then submit */
