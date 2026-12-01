@@ -244,7 +244,7 @@
 +#endif /* SWEET_ADRENO_ABI_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetAdreno.cpp
-@@ -0,0 +1,964 @@
+@@ -0,0 +1,972 @@
 +/*
 + * SweetAdreno630: IOKit service and user client for the Adreno 630 of the Poco F1.
 + *
@@ -322,6 +322,7 @@
 +	IOBufferMemoryDescriptor *buf;          /* == md for BOs made by GEM_NEW, else NULL */
 +	SweetSurface             *surface;      /* retained for surface BOs */
 +	uint8_t                  *kva;          /* kernel alias (write-combined for GEM_NEW BOs) */
++	uint64_t                  pa;           /* arena physical address for GEM_NEW BOs, else 0 */
 +	uint64_t                  size;
 +	uint64_t                  iova;
 +	uint64_t                  vaLen;        /* what was taken from the allocator (size + guard) */
@@ -585,6 +586,7 @@
 +		g->surface = NULL;
 +	}
 +	g->kva = NULL;
++	g->pa = 0;
 +	g->iova = IOVA_UNSET;
 +}
 +
@@ -608,8 +610,14 @@
 +	bool ok = true;
 +	uint64_t mapped = 0;
 +	for (; mapped < size && ok; mapped += PAGE_SIZE) {
-+		IOByteCount length = 0;
-+		addr64_t pa = slot->md->getPhysicalSegment(mapped, &length, kIOMemoryMapperNone);
++		uint64_t pa;
++		if (slot->pa != 0) {
++			/* GEM_NEW: the arena address is already known, no descriptor walk needed. */
++			pa = slot->pa + mapped;
++		} else {
++			IOByteCount length = 0;
++			pa = (uint64_t)slot->md->getPhysicalSegment(mapped, &length, kIOMemoryMapperNone);
++		}
 +		ok = pa != 0 && (pa & (PAGE_SIZE - 1)) == 0 && sweet_gpu_vm_map(iova + mapped, pa, ro);
 +	}
 +	if (!ok) {
