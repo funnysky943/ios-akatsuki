@@ -244,7 +244,7 @@
 +#endif /* SWEET_ADRENO_ABI_H */
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetAdreno.cpp
-@@ -0,0 +1,960 @@
+@@ -0,0 +1,964 @@
 +/*
 + * SweetAdreno630: IOKit service and user client for the Adreno 630 of the Poco F1.
 + *
@@ -299,7 +299,7 @@
 +bool sweet_gpu_fence_done(uint32_t fence);
 +uint32_t sweet_gpu_fence_last(void);
 +void sweet_gpu_mark_lost(void);
-void sweet_gpu_reset_lost(void);
++void sweet_gpu_reset_lost(void);
 +void sweet_gpu_report(const char *why);
 +void SweetAdrenoPublish(void);
 +}
