@@ -1,0 +1,29 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1351,6 +1351,11 @@ sweet_gpu_dump_cp_state(const char *why)
+ 	    gpu_cp_rd(core, A6XX_CP_HW_FAULT), gpu_cp_rd(core, A6XX_CP_INTERRUPT_STATUS),
+ 	    gpu_cp_rd(core, A6XX_CP_PROTECT_STATUS), gpu_cp_rd(core, A6XX_RBBM_INT_0_STATUS),
+ 	    gpu_cp_rd(core, A6XX_CP_SQE_CNTL));
++	if (gpu_blob != 0) {
++		printf("SWEET GPU: %s: fence scratch %u submitted %u\n", why,
++		    *(volatile uint32_t *)(gpu_blob + GPU_CP_SCRATCH + GPU_CP_SCRATCH_FENCE),
++		    gpu_cp_seq);
++	}
+ 
+ 	/*
+ 	 * The numbers above cannot tell "the CP never fetched the buffer" from "it fetched it and stopped in
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -1170,8 +1170,10 @@ SweetAdrenoUserClient::waitFenceCall(struct sweet_msm_wait_fence *r)
+ 		ret = waitFence(r->fence, ns) ? kIOReturnSuccess : (sweet_gpu_ready() ? kIOReturnTimeout : kIOReturnNotReady);
+ 		IOLog("SWEET ADRENO: wait fence %u (%llu ns) -> %#x, last %u\n", r->fence,
+ 		    (unsigned long long)ns, ret, sweet_gpu_fence_last());
+-		if (ret == kIOReturnTimeout) {
+-			/* one dump per boot: the first hang is the interesting one, the rest repeat it */
++		if (ret != kIOReturnSuccess && !sweet_gpu_fence_done(r->fence)) {
++			/* one dump per boot: the first hang is the interesting one, the rest repeat it.
++			 * The wait marks the GPU lost, which also turns the return into NotReady, so
++			 * this cannot key on the return code - only on the fence still missing. */
+ 			static bool dumped;
+ 
+ 			if (!dumped) {

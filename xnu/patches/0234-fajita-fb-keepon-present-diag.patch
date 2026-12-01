@@ -1,0 +1,60 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -544,6 +544,37 @@ AppleCLCD::present(const uint8_t *rec)
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
++			/* First presents only: say whether the surface has any colour in
++			 * it at all. A black panel cannot tell "the GUI is black" from
++			 * "the GUI never arrived"; this can. */
++			static uint32_t diag;
++			if (diag < 8 && w > 0 && h > 0) {
++				uint32_t nonblack = 0, sampled = 0, sum = 0, first = 0;
++				int32_t stepx = w > 64 ? w / 64 : 1;
++				int32_t stepy = h > 64 ? h / 64 : 1;
++
++				for (int32_t yy = 0; yy < h; yy += stepy) {
++					const uint8_t *row = (const uint8_t *)(src + s->offset +
++					    (uint64_t)(sy + yy) * s->bytesPerRow + (uint64_t)sx * 4);
++					for (int32_t xx = 0; xx < w; xx += stepx) {
++						uint32_t v;
++
++						memcpy(&v, row + (uint64_t)xx * 4, sizeof(v));
++						uint32_t c = wide ? (v & 0x3fffffffu) : (v & 0x00ffffffu);
++						if (sampled == 0) {
++							first = v;
++						}
++						sampled++;
++						sum += c;
++						if (c != 0) {
++							nonblack++;
++						}
++					}
++				}
++				diag++;
++				IOLog("SWEET FB: present %u: surface %u %ux%u fmt 0x%x nonblack %u/%u sum %#x first %#x\n",
++				    diag, id, s->width, s->height, s->pixelFormat, nonblack, sampled, sum, first);
++			}
+ 			for (int32_t y = 0; y < h; y++) {
+ 				const uint8_t *row = (const uint8_t *)(src + s->offset +
+ 				    (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
+@@ -706,6 +737,19 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
++			static int keepon = -1;
++
++			if (keepon < 0) {
++				keepon = 0;
++				(void)PE_parse_boot_argn("sweetfb_keepon", &keepon, sizeof(keepon));
++			}
++			if (off && keepon) {
++				/* Bring-up: backboardd blanks the panel before the GUI is
++				 * ready, and a blanked panel presents nothing, so the one
++				 * thing it would prove is hidden. Keep it on to see. */
++				IOLog("SWEET FB: display off requested, ignored (sweetfb_keepon)\n");
++				break;
++			}
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
