@@ -35,7 +35,7 @@
  static vm_offset_t gpu_pt_blob;      /* where the page tables live */
  
  static bool
-@@ -1335,13 +1356,191 @@
+@@ -1335,13 +1356,199 @@
  	return ok;
  }
  
