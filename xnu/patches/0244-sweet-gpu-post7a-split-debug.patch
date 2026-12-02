@@ -1,0 +1,29 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -4322,7 +4322,15 @@
+ 								gpu_ring_emit(g + GPU_CP_RING, 0);
+ 								gpu_ring_flush(gpu, gpu_cp_wptr);
+ 								if (gpu_ring_wait_idle(gpu, "CP_SET_SECURE_MODE 0")) {
++									if (level == 15) {
++										printf("SWEET GPU: debug stop before NOP test (adreno=15)\n");
++										return;
++									}
+ 									ok = gpu_cp_nop_test(gpu, g);
++									if (level == 16) {
++										printf("SWEET GPU: debug stop after NOP test (adreno=16)\n");
++										return;
++									}
+ 									if (ok) {
+ 										ok = gpu_cp_fill_test(gpu, g);
+ 									}
+@@ -4343,6 +4351,10 @@
+ 									}
+ 									if (ok) {
+ 										ok = gpu_bo_test(gpu, g);
++									}
++									if (level == 17) {
++										printf("SWEET GPU: debug stop after GPU tests (adreno=17)\n");
++										return;
+ 									}
+ 								}
+ 								int hold = 0;
