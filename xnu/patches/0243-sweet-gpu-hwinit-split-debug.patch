@@ -1,0 +1,43 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1424,6 +1424,14 @@
+ 
+ 	/* a6xx_set_hwcg(): the 3D blocks' clock gating, before anything else in CORE. */
+ 	gpu_hwcg_init(core, gmu);
++	{
++		int dbg = 0;
++		PE_parse_boot_argn("adreno", &dbg, sizeof(dbg));
++		if (dbg == 12) {
++			printf("SWEET GPU: debug stop after hwcg_init (adreno=12)\n");
++			return false;
++		}
++	}
+ 
+ 	gpu_cp_wr(core, A6XX_RBBM_VBIF_CLIENT_QOS_CNTL, 3);
+ 	gpu_cp_wr(core, A6XX_VBIF_GATE_OFF_WRREQ_EN, 9);          /* a630 only */
+@@ -1457,6 +1465,14 @@
+ 	gpu_cp_wr(core, A6XX_UCHE_CLIENT_PF, (1u << 7) | 1u);
+ 	/* a6xx_set_cp_protect(): after CORE, before the ring is armed. */
+ 	gpu_cp_protect(core);
++	{
++		int dbg = 0;
++		PE_parse_boot_argn("adreno", &dbg, sizeof(dbg));
++		if (dbg == 13) {
++			printf("SWEET GPU: debug stop after cp_protect (adreno=13)\n");
++			return false;
++		}
++	}
+ 	/* The ring and the SQE through context CB1; completion is polled (INT mask 0). */
+ 	gpu_cp_wr64(core, A6XX_CP_SQE_INSTR_BASE, GPU_VA_CP_SQE);
+ 	gpu_cp_wr64(core, A6XX_CP_RB_BASE, GPU_VA_CP_RING);
+@@ -4286,6 +4302,10 @@
+ 					printf("SWEET GPU: --- stage 7a: cp hw_init\n");
+ 					if (gpu_cp_hw_init(gpu, gmu) &&
+ 					    gpu_cp_start(gpu, g + GPU_CP_RING)) {
++						if (level == 14) {
++							printf("SWEET GPU: debug stop after cp_hw_init+cp_start (adreno=14)\n");
++							return;
++						}
+ 						/* The zap is the only step that enters the secure
+ 						 * world, so it stays behind `zap=1`; once it has run
+ 						 * the CP can leave secure mode and take the NOP test,
