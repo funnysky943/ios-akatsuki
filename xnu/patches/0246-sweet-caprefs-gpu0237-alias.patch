@@ -1,0 +1,34 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1121,15 +1121,22 @@
+ 	/*
+ 	 * Disabled by default: seeding these CA prefs has been correlated with
+ 	 * early GPU init hangs on akatsuki (see 0237/0240). Require explicit
+-	 * opt-in until the root cause is understood.
+-	 */
+-	if (!PE_parse_boot_argn("sweetcaprefs", &disable, sizeof(disable)) || !disable) {
+-		if (PE_parse_boot_argn("nosweetcaprefs", &disable, sizeof(disable)) && disable) {
+-			printf("SWEET PREFS: disabled by nosweetcaprefs\n");
+-		} else {
+-			printf("SWEET PREFS: skipped (set sweetcaprefs=1 to enable)\n");
+-		}
+-		return;
++	 * opt-in until the root cause is understood. gpu0237=1 is an alias.
++	 */
++	{
++		int enable = 0;
++		int alias = 0;
++		PE_parse_boot_argn("sweetcaprefs", &enable, sizeof(enable));
++		PE_parse_boot_argn("gpu0237", &alias, sizeof(alias));
++		if (!enable && !alias) {
++			int nos = 0;
++			if (PE_parse_boot_argn("nosweetcaprefs", &nos, sizeof(nos)) && nos) {
++				printf("SWEET PREFS: disabled by nosweetcaprefs\n");
++			} else {
++				printf("SWEET PREFS: skipped (set sweetcaprefs=1 or gpu0237=1 to enable)\n");
++			}
++			return;
++		}
+ 	}
+ 
+ 	if (!PE_parse_boot_argn("metalplugin", &metalplugin, sizeof(metalplugin)) ||

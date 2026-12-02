@@ -1,0 +1,91 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1208,6 +1208,17 @@
+ static void
+ gpu_hwcg_init(vm_offset_t core, vm_offset_t gmu)
+ {
++	int on = 1;
++	int patch0238 = 1;
++	int patch0239 = 1;
++	PE_parse_boot_argn("hwcg", &on, sizeof(on));
++	PE_parse_boot_argn("gpu0238", &patch0238, sizeof(patch0238));
++	PE_parse_boot_argn("gpu0239", &patch0239, sizeof(patch0239));
++	if (!on || !patch0238) {
++		printf("SWEET GPU: hwcg: skipped (%s)\n",
++		    !patch0238 ? "gpu0238=0" : "hwcg=0");
++		return;
++	}
+ 	static const struct { uint32_t reg, val; } hwcg[] = {
+ 		{ 0x000b0u, 0x02222222u }, /* RBBM_CLOCK_CNTL_SP0 */
+ 		{ 0x000b1u, 0x02222222u }, /* RBBM_CLOCK_CNTL_SP1 */
+@@ -1335,7 +1346,11 @@
+ 	}
+ 	gpu_wr_quiet(gmu, GPU_GMU_GX_SPTPRAC_CLOCK, v & ~1u);
+ 	for (unsigned i = 0; i < n; i++) {
+-		gpu_wr_quiet(core, 4u * hwcg[i].reg, hwcg[i].val);
++		uint32_t val = hwcg[i].val;
++		/* 0239 fix: SP0-3 CNTL must be 0x02222222, not 0x22222222 */
++		if (!patch0239 && hwcg[i].reg >= 0x000b0u && hwcg[i].reg <= 0x000b3u)
++			val = 0x22222222u;
++		gpu_wr_quiet(core, 4u * hwcg[i].reg, val);
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	v = gpu_rd_quiet(gmu, GPU_GMU_GX_SPTPRAC_CLOCK);
+@@ -1357,6 +1372,17 @@
+ static void
+ gpu_cp_protect(vm_offset_t core)
+ {
++	int on = 1;
++	int patch0238 = 1;
++	int patch0239 = 1;
++	PE_parse_boot_argn("cpprotect", &on, sizeof(on));
++	PE_parse_boot_argn("gpu0238", &patch0238, sizeof(patch0238));
++	PE_parse_boot_argn("gpu0239", &patch0239, sizeof(patch0239));
++	if (!on || !patch0238) {
++		printf("SWEET GPU: cp protect: skipped (%s)\n",
++		    !patch0238 ? "gpu0238=0" : "cpprotect=0");
++		return;
++	}
+ 	static const struct { uint32_t reg, val; } protect[] = {
+ 		{ 0x0084fu, 0x0000000bu }, /* CP_PROTECT_CNTL */
+ 		{ 0x00850u, 0x13fc0000u }, /* CP_PROTECT(0) */
+@@ -1395,11 +1421,15 @@
+ 	const unsigned n = sizeof(protect) / sizeof(protect[0]);
+ 
+ 	for (unsigned i = 0; i < n; i++) {
+-		gpu_cp_wr(core, protect[i].reg, protect[i].val);
++		uint32_t val = protect[i].val;
++		/* 0239 fix: CP_PROTECT(9) must be 0x02f008d0, not 0x02b808de */
++		if (!patch0239 && protect[i].reg == 0x00859u)
++			val = 0x02b808deu;
++		gpu_cp_wr(core, protect[i].reg, val);
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	printf("SWEET GPU: cp protect: %u entries, cntl %#x first %#x last %#x\n", n,
+-	    gpu_cp_rd(core, 0x084fu), gpu_cp_rd(core, 0x0850u), gpu_cp_rd(core, 0x086fu));
++	printf("SWEET GPU: cp protect: %u entries, cntl %#x first %#x last %#x (gpu0239=%d)\n", n,
++	    gpu_cp_rd(core, 0x084fu), gpu_cp_rd(core, 0x0850u), gpu_cp_rd(core, 0x086fu), patch0239);
+ }
+ 
+ /* The subset of Linux's a6xx hw_init a NOP test needs (Bergamota's version). */
+@@ -4370,8 +4400,20 @@
+ 									    "zap authenticated, ring live at wptr %u\n",
+ 									    gpu_cp_wptr);
+ 									(void)gpu_abi_test();
++									if (level == 18) {
++										printf("SWEET GPU: debug stop after gpu_abi_test (adreno=18)\n");
++										return;
++									}
+ 									gpu_dev_register();
++									if (level == 19) {
++										printf("SWEET GPU: debug stop after gpu_dev_register (adreno=19)\n");
++										return;
++									}
+ 									SweetAdrenoPublish();
++									if (level == 20) {
++										printf("SWEET GPU: debug stop after SweetAdrenoPublish (adreno=20)\n");
++										return;
++									}
+ 								} else {
+ 									gpu_zap_shutdown();
+ 								}
