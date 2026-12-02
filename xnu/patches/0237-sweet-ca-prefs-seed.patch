@@ -1,0 +1,91 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -87,6 +87,8 @@
+ #include <sys/kauth.h>
+ #include <sys/systm.h>
+ #include <sys/vnode_internal.h>
++#include <sys/uio.h>
++#include <sys/fcntl.h>
+ #include <sys/conf.h>
+ #include <sys/buf_internal.h>
+ #include <sys/user.h>
+@@ -1075,6 +1077,68 @@ bsd_init(void)
+ 	bsd_init_kprintf("done\n");
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET: CoreAnimation decides whether the window server's drawable is a
++ * two-plane 10-bit surface or a single-plane 8-bit one when it sets the
++ * display up, which happens before the Metal plug-in is discovered. HakiOS's
++ * air_metal serves the 8-bit formats only, so these three preferences must
++ * exist on disk before backboardd starts. Fajita needed exactly this and a
++ * +load in the bundle was too late; seeding them here, after the root is
++ * mounted and before launchd is loaded, applies the fix from the boot image
++ * without touching the root image.
++ */
++static const char sweet_ca_prefs_plist[] =
++    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
++    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++    "<plist version=\"1.0\">\n"
++    "<dict>\n"
++    "\t<key>CAEnableFramebufferCompression</key>\n"
++    "\t<false/>\n"
++    "\t<key>CAEnableIOSurfaceCompression</key>\n"
++    "\t<false/>\n"
++    "\t<key>CAEnableDeepFramebuffer</key>\n"
++    "\t<false/>\n"
++    "</dict>\n"
++    "</plist>\n";
++
++static void
++sweet_seed_ca_prefs(void)
++{
++	static const char *const paths[] = {
++		"/private/var/preferences/com.apple.backboardd.plist",
++		"/private/var/preferences/backboardd.plist",
++		"/private/var/preferences/com.apple.CoreAnimation.plist",
++	};
++	vfs_context_t ctx = vfs_context_kernel();
++	kauth_cred_t cred = vfs_context_ucred(ctx);
++	proc_t p = current_proc();
++	int len = (int)(sizeof(sweet_ca_prefs_plist) - 1);
++
++	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++		vnode_t vp = NULLVP;
++		int resid = 0;
++		int error = vnode_open(paths[i], O_CREAT | O_TRUNC | FWRITE,
++		    0644, 0, &vp, ctx);
++
++		if (error != 0) {
++			printf("SWEET PREFS: open %s failed: %d\n", paths[i], error);
++			continue;
++		}
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)sweet_ca_prefs_plist, len,
++		    0, UIO_SYSSPACE, IO_NOAUTH, cred, &resid, p);
++		if (error != 0 || resid != 0) {
++			printf("SWEET PREFS: write %s failed: %d (resid %d)\n",
++			    paths[i], error, resid);
++		} else {
++			printf("SWEET PREFS: wrote %s (%d bytes)\n", paths[i], len);
++		}
++		vnode_close(vp, FWRITE, ctx);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ void
+ bsdinit_task(void)
+ {
+@@ -1101,6 +1165,10 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_seed_ca_prefs();
++#endif
++
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
