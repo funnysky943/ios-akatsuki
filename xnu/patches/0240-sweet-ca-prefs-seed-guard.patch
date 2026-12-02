@@ -1,0 +1,51 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1111,16 +1111,42 @@
+ 		"/private/var/preferences/backboardd.plist",
+ 		"/private/var/preferences/com.apple.CoreAnimation.plist",
+ 	};
+-	vfs_context_t ctx = vfs_context_kernel();
+-	kauth_cred_t cred = vfs_context_ucred(ctx);
+-	proc_t p = current_proc();
++	vfs_context_t ctx;
++	kauth_cred_t cred;
++	proc_t p;
+ 	int len = (int)(sizeof(sweet_ca_prefs_plist) - 1);
++	int disable = 0;
++	int metalplugin = 0;
++
++	if (PE_parse_boot_argn("nosweetcaprefs", &disable, sizeof(disable)) && disable) {
++		printf("SWEET PREFS: disabled by nosweetcaprefs\n");
++		return;
++	}
++
++	/*
++	 * Only seed when a Metal plug-in is expected. The prefs force 8-bit
++	 * surfaces for AirMetal; seeding them unconditionally can destabilize
++	 * non-Metal boots.
++	 */
++	if (!PE_parse_boot_argn("metalplugin", &metalplugin, sizeof(metalplugin)) ||
++	    metalplugin == 0) {
++		printf("SWEET PREFS: skipped (metalplugin not active)\n");
++		return;
++	}
++
++	ctx = vfs_context_kernel();
++	if (ctx == NULL) {
++		return;
++	}
++	cred = vfs_context_ucred(ctx);
++	p = vfs_context_proc(ctx);
+ 
+ 	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+ 		vnode_t vp = NULLVP;
+ 		int resid = 0;
+-		int error = vnode_open(paths[i], O_CREAT | O_TRUNC | FWRITE,
+-		    0644, 0, &vp, ctx);
++		int error = vnode_open(paths[i],
++		    O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW,
++		    0644, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+ 
+ 		if (error != 0) {
+ 			printf("SWEET PREFS: open %s failed: %d\n", paths[i], error);
