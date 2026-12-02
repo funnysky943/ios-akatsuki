@@ -1,0 +1,26 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -4211,6 +4211,11 @@
+ 			printf("SWEET GPU: hfi test %s\n", id == 5 ? "ok" : "failed");
+ 		}
+ 
++		if (level == 10) {
++			printf("SWEET GPU: debug stop before stage 5 (adreno=10)\n");
++			return;
++		}
++
+ 		/* ---- stage 5: the GX rail and SPTPRAC ---- */
+ 		printf("SWEET GPU: --- stage 5: gx rail\n");
+ 		{
+@@ -4271,6 +4276,11 @@
+ 					uint32_t c1 = gpu_rd_quiet(gmu, GPU_GMU_AO_COUNTER_L);
+ 					printf("SWEET GPU: GPU ANSWERS: rbbm_status %#x, cp_status1 %#x, GMU counter %#x -> %#x (%s)\n",
+ 					    rbbm, cp1, c0, c1, c0 != c1 ? "ticking" : "still");
++
++					if (level == 11) {
++						printf("SWEET GPU: debug stop before stage 7a (adreno=11)\n");
++						return;
++					}
+ 
+ 					/* ---- stage 7a: the CP's hardware initialisation ---- */
+ 					printf("SWEET GPU: --- stage 7a: cp hw_init\n");
