@@ -1,0 +1,26 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1209,9 +1209,9 @@ gpu_hwcg_init(vm_offset_t core, vm_offset_t gmu)
+ {
+ 	static const struct { uint32_t reg, val; } hwcg[] = {
+-		{ 0x000b0u, 0x22222222u }, /* RBBM_CLOCK_CNTL_SP0 */
+-		{ 0x000b1u, 0x22222222u }, /* RBBM_CLOCK_CNTL_SP1 */
+-		{ 0x000b2u, 0x22222222u }, /* RBBM_CLOCK_CNTL_SP2 */
+-		{ 0x000b3u, 0x22222222u }, /* RBBM_CLOCK_CNTL_SP3 */
++		{ 0x000b0u, 0x02222222u }, /* RBBM_CLOCK_CNTL_SP0 */
++		{ 0x000b1u, 0x02222222u }, /* RBBM_CLOCK_CNTL_SP1 */
++		{ 0x000b2u, 0x02222222u }, /* RBBM_CLOCK_CNTL_SP2 */
++		{ 0x000b3u, 0x02222222u }, /* RBBM_CLOCK_CNTL_SP3 */
+ 		{ 0x000b4u, 0x02022220u }, /* RBBM_CLOCK_CNTL2_SP0 */
+ 		{ 0x000b5u, 0x02022220u }, /* RBBM_CLOCK_CNTL2_SP1 */
+ 		{ 0x000b6u, 0x02022220u }, /* RBBM_CLOCK_CNTL2_SP2 */
+@@ -1363,7 +1363,7 @@ gpu_cp_protect(vm_offset_t core)
+ 		{ 0x00856u, 0x82080800u }, /* CP_PROTECT(6) */
+ 		{ 0x00857u, 0x802008a0u }, /* CP_PROTECT(7) */
+ 		{ 0x00858u, 0x809008abu }, /* CP_PROTECT(8) */
+-		{ 0x00859u, 0x02b808deu }, /* CP_PROTECT(9) */
++		{ 0x00859u, 0x02f008d0u }, /* CP_PROTECT(9) */
+ 		{ 0x0085au, 0x81340900u }, /* CP_PROTECT(10) */
+ 		{ 0x0085bu, 0x89c8098du }, /* CP_PROTECT(11) */
+ 		{ 0x0085cu, 0x80040e00u }, /* CP_PROTECT(12) */
