@@ -1,0 +1,31 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1118,16 +1118,20 @@
+ 	int disable = 0;
+ 	int metalplugin = 0;
+ 
+-	if (PE_parse_boot_argn("nosweetcaprefs", &disable, sizeof(disable)) && disable) {
+-		printf("SWEET PREFS: disabled by nosweetcaprefs\n");
++	/*
++	 * Disabled by default: seeding these CA prefs has been correlated with
++	 * early GPU init hangs on akatsuki (see 0237/0240). Require explicit
++	 * opt-in until the root cause is understood.
++	 */
++	if (!PE_parse_boot_argn("sweetcaprefs", &disable, sizeof(disable)) || !disable) {
++		if (PE_parse_boot_argn("nosweetcaprefs", &disable, sizeof(disable)) && disable) {
++			printf("SWEET PREFS: disabled by nosweetcaprefs\n");
++		} else {
++			printf("SWEET PREFS: skipped (set sweetcaprefs=1 to enable)\n");
++		}
+ 		return;
+ 	}
+ 
+-	/*
+-	 * Only seed when a Metal plug-in is expected. The prefs force 8-bit
+-	 * surfaces for AirMetal; seeding them unconditionally can destabilize
+-	 * non-Metal boots.
+-	 */
+ 	if (!PE_parse_boot_argn("metalplugin", &metalplugin, sizeof(metalplugin)) ||
+ 	    metalplugin == 0) {
+ 		printf("SWEET PREFS: skipped (metalplugin not active)\n");
