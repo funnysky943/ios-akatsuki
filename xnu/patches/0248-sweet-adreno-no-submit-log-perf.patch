@@ -1,0 +1,17 @@
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+index 0e2ae05..f6554af 100644
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -1150,12 +1150,10 @@ SweetAdrenoUserClient::submit(struct sweet_msm_gem_submit *r)
+ 		}
+ 		fLastFence = fence;
+ 		r->fence = fence;
+ 		r->fence_fd = -1;
+ 		ret = kIOReturnSuccess;
+-		IOLog("SWEET ADRENO: submit %u bos %u cmds, ib %#llx %u dwords, fence %u\n",
+-		    r->nr_bos, r->nr_cmds, ib[0], ibn[0], fence);
+ 	}
+ unlock:
+ 	IOLockUnlock(gAdrenoLock);
+ out:
+ 	if (bos != NULL) {

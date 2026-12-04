@@ -1,0 +1,100 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1589,8 +1589,6 @@
+ {
+ 	for (unsigned i = 0; i < 100000; i++) {
+ 		if (gpu_cp_rd(core, A6XX_CP_RB_RPTR) == gpu_cp_wptr) {
+-			printf("SWEET GPU: cp %s: ring idle (RPTR=WPTR=%u) rbbm_status %#x\n",
+-			    what, gpu_cp_wptr, gpu_cp_rd(core, A6XX_RBBM_STATUS));
+ 			return true;
+ 		}
+ 		gpu_wait_ms(1);
+@@ -2610,6 +2608,17 @@
+ 			(void)gpu_sptprac_on(hfi_gmu);
+ 		}
+ 	}
++	{
++		uint32_t rptr = gpu_cp_rd(gpu_core, A6XX_CP_RB_RPTR);
++		uint32_t ring_dwords = GPU_CP_RING_BYTES / 4;
++		uint32_t space = (rptr + ring_dwords - gpu_cp_wptr - 1) % ring_dwords;
++		uint32_t need = count * 4u + 5u;
++		if (space < need + 16) {
++			if (!gpu_ring_wait_idle(gpu_core, "submit ring-full")) {
++				return 0;
++			}
++		}
++	}
+ 	for (unsigned i = 0; i < count; i++) {
+ 		gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_INDIRECT_BUFFER_PFE, 3));
+ 		gpu_ring_emit(gpu_blob + GPU_CP_RING, (uint32_t)ib_iova[i]);
+@@ -2623,10 +2632,6 @@
+ 	gpu_ring_emit(gpu_blob + GPU_CP_RING, 0);
+ 	gpu_ring_emit(gpu_blob + GPU_CP_RING, ++gpu_cp_seq);
+ 	gpu_ring_flush(gpu_core, gpu_cp_wptr);
+-
+-	if (!gpu_ring_wait_idle(gpu_core, "submit")) {
+-		return 0;
+-	}
+ 	return gpu_cp_seq;
+ }
+ 
+@@ -2806,8 +2811,31 @@
+ 	if (arg->offset >= bo->size || arg->dwords * 4u > bo->size - arg->offset) {
+ 		return EINVAL;
+ 	}
+-	if (!gpu_cp_submit(gpu_core, gpu_blob, bo->va + arg->offset, arg->dwords)) {
+-		return EIO;
++	/* Async submit: queue IB + fence and return immediately. The caller
++	 * waits on the fence via the WAIT ioctl. This avoids a synchronous
++	 * ring-idle poll+printf per submission. */
++	{
++		vm_offset_t ring = gpu_blob + GPU_CP_RING;
++		uint32_t space;
++		uint32_t rptr = gpu_cp_rd(gpu_core, A6XX_CP_RB_RPTR);
++		uint32_t ring_dwords = GPU_CP_RING_BYTES / 4;
++		space = (rptr + ring_dwords - gpu_cp_wptr - 1) % ring_dwords;
++		if (space < 16) {
++			/* Ring nearly full: wait for some drain. */
++			if (!gpu_ring_wait_idle(gpu_core, "submit ring-full")) {
++				return EIO;
++			}
++		}
++		gpu_ring_emit(ring, gpu_pkt7(GPU_CP_INDIRECT_BUFFER_PFE, 3));
++		gpu_ring_emit(ring, bo->va + arg->offset);
++		gpu_ring_emit(ring, 0);
++		gpu_ring_emit(ring, arg->dwords);
++		gpu_ring_emit(ring, gpu_pkt7(GPU_CP_EVENT_WRITE, 4));
++		gpu_ring_emit(ring, GPU_CP_CACHE_FLUSH_TS);
++		gpu_ring_emit(ring, (uint32_t)(GPU_VA_CP_SCRATCH + GPU_CP_SCRATCH_FENCE));
++		gpu_ring_emit(ring, 0);
++		gpu_ring_emit(ring, ++gpu_cp_seq);
++		gpu_ring_flush(gpu_core, gpu_cp_wptr);
+ 	}
+ 	gpu_last_fence = gpu_cp_seq;
+ 	arg->fence = gpu_last_fence;
+@@ -2830,11 +2858,11 @@
+ 	 * least this fence". */
+ 	ts = (volatile uint32_t *)(gpu_blob + GPU_CP_SCRATCH + GPU_CP_SCRATCH_FENCE);
+ 	ms = arg->timeout_ms ? arg->timeout_ms : 1000;
+-	for (unsigned i = 0; i < ms; i++) {
++	for (unsigned i = 0; i < ms * 4; i++) {
+ 		if (*ts >= arg->fence) {
+ 			return 0;
+ 		}
+-		gpu_wait_ms(1);
++		delay(250);
+ 	}
+ 	return ETIMEDOUT;
+ }
+@@ -2938,10 +2966,7 @@
+ static int
+ sweet_gpu_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int flags, struct proc *p)
+ {
+-	int rc = gpu_dev_ioctl(dev, cmd, data, flags, p);
+-
+-	printf("SWEET GPU: ioctl %#lx -> %d\n", cmd, rc);
+-	return rc;
++	return gpu_dev_ioctl(dev, cmd, data, flags, p);
+ }
+ 
+ static int
