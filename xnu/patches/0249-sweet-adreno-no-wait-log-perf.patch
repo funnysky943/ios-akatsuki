@@ -1,0 +1,15 @@
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -1183,12 +1183,10 @@
+ 		ret = kIOReturnBadArgument;             /* not a submitted sequence number */
+ 	} else {
+ 		uint64_t ns = (r->timeout.tv_sec < 0 || r->timeout.tv_nsec < 0) ? 0 :
+ 		    (uint64_t)r->timeout.tv_sec * NSEC_PER_SEC + (uint64_t)r->timeout.tv_nsec;
+ 		ret = waitFence(r->fence, ns) ? kIOReturnSuccess : (sweet_gpu_ready() ? kIOReturnTimeout : kIOReturnNotReady);
+-		IOLog("SWEET ADRENO: wait fence %u (%llu ns) -> %#x, last %u\n", r->fence,
+-		    (unsigned long long)ns, ret, sweet_gpu_fence_last());
+ 		if (ret != kIOReturnSuccess && !sweet_gpu_fence_done(r->fence)) {
+ 			/* one dump per boot: the first hang is the interesting one, the rest repeat it.
+ 			 * The wait marks the GPU lost, which also turns the return into NotReady, so
+ 			 * this cannot key on the return code - only on the fence still missing. */
+ 			static bool dumped;
