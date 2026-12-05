@@ -1,0 +1,174 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 0000000..0000000 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -23,10 +23,11 @@
+ /* stage 8: buffer allocation and cache attributes */
+ #include <sys/conf.h>
+ #include <sys/uio_internal.h>   /* struct uio lives here, not in sys/uio.h */
+ #include <sys/ioccom.h>
+ #include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* iokit/Kernel/arm/SweetAdreno.cpp: the service a client opens */
+ extern void SweetAdrenoPublish(void);
+ void sweet_gpu_probe(void);
+@@ -1549,12 +1550,24 @@ static uint32_t
+ gpu_pkt4(uint32_t reg, uint32_t cnt)
+ {
+ 	return 0x40000000u | (cnt & 0x7fu) | (gpu_parity(cnt) << 7) |
+ 	    ((reg & 0x3ffffu) << 8) | (gpu_parity(reg) << 27);
+ }
+ 
+ /* stage 7b: the ring, CP_ME_INIT and the first PM4 packets ---------- */
+ 
+ static unsigned gpu_cp_wptr;            /* dwords written into the ring */
++static lck_grp_t *gpu_lck_grp;
++static lck_mtx_t *gpu_lock;
++
++static void
++gpu_lock_init(void)
++{
++	if (gpu_lock != NULL) {
++		return;
++	}
++	gpu_lck_grp = lck_grp_alloc_init("sweet_gpu", LCK_GRP_ATTR_NULL);
++	gpu_lock = lck_mtx_alloc_init(gpu_lck_grp, LCK_ATTR_NULL);
++}
+ 
+ /* PM4 type 7 carries a parity bit for the count and one for the opcode, so the
+  * CP can reject a packet that was mangled on its way through the ring. */
+@@ -2608,38 +2621,53 @@ sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned co
+ 			(void)gpu_sptprac_on(hfi_gmu);
+ 		}
+ 	}
+-	{
+-		uint32_t rptr = gpu_cp_rd(gpu_core, A6XX_CP_RB_RPTR);
+-		uint32_t ring_dwords = GPU_CP_RING_BYTES / 4;
+-		uint32_t space = (rptr + ring_dwords - gpu_cp_wptr - 1) % ring_dwords;
+-		uint32_t need = count * 4u + 5u;
+-		if (space < need + 16) {
+-			if (!gpu_ring_wait_idle(gpu_core, "submit ring-full")) {
+-				return 0;
+-			}
+-		}
+-	}
+-	for (unsigned i = 0; i < count; i++) {
+-		gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_INDIRECT_BUFFER_PFE, 3));
+-		gpu_ring_emit(gpu_blob + GPU_CP_RING, (uint32_t)ib_iova[i]);
+-		gpu_ring_emit(gpu_blob + GPU_CP_RING, (uint32_t)(ib_iova[i] >> 32));
+-		gpu_ring_emit(gpu_blob + GPU_CP_RING, ib_dwords[i]);
+-	}
+-	gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_EVENT_WRITE, 4));
+-	gpu_ring_emit(gpu_blob + GPU_CP_RING, GPU_CP_CACHE_FLUSH_TS);
+-	gpu_ring_emit(gpu_blob + GPU_CP_RING,
+-	    (uint32_t)(GPU_VA_CP_SCRATCH + GPU_CP_SCRATCH_FENCE));
+-	gpu_ring_emit(gpu_blob + GPU_CP_RING, 0);
+-	gpu_ring_emit(gpu_blob + GPU_CP_RING, ++gpu_cp_seq);
+-	gpu_ring_flush(gpu_core, gpu_cp_wptr);
+-	return gpu_cp_seq;
++	gpu_lock_init();
++	lck_mtx_lock(gpu_lock);
++	{
++		uint32_t ring_dwords = GPU_CP_RING_BYTES / 4;
++		uint32_t need = count * 4u + 5u;
++		uint32_t rptr = gpu_cp_rd(gpu_core, A6XX_CP_RB_RPTR);
++		uint32_t space = (rptr + ring_dwords - gpu_cp_wptr - 1) % ring_dwords;
++		if (space < need + 16) {
++			/* Hold the lock while waiting: no concurrent emitter may
++			 * advance wptr while we wait for drain. */
++			if (!gpu_ring_wait_idle(gpu_core, "submit ring-full")) {
++				lck_mtx_unlock(gpu_lock);
++				return 0;
++			}
++		}
++	}
++	for (unsigned i = 0; i < count; i++) {
++		gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_INDIRECT_BUFFER_PFE, 3));
++		gpu_ring_emit(gpu_blob + GPU_CP_RING, (uint32_t)ib_iova[i]);
++		gpu_ring_emit(gpu_blob + GPU_CP_RING, (uint32_t)(ib_iova[i] >> 32));
++		gpu_ring_emit(gpu_blob + GPU_CP_RING, ib_dwords[i]);
++	}
++	gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_EVENT_WRITE, 4));
++	gpu_ring_emit(gpu_blob + GPU_CP_RING, GPU_CP_CACHE_FLUSH_TS);
++	gpu_ring_emit(gpu_blob + GPU_CP_RING,
++	    (uint32_t)(GPU_VA_CP_SCRATCH + GPU_CP_SCRATCH_FENCE));
++	gpu_ring_emit(gpu_blob + GPU_CP_RING, 0);
++	gpu_ring_emit(gpu_blob + GPU_CP_RING, ++gpu_cp_seq);
++	gpu_last_fence = gpu_cp_seq;
++	gpu_ring_flush(gpu_core, gpu_cp_wptr);
++	/* Synchronous: wait for ring drain (CP consumed IB + EVENT_WRITE).
++	 * 0247 tried async submit but that exposed GPU hangs under real
++	 * CoreAnimation workloads; keep the lock (prevents ring corruption)
++	 * and the log-spam removals (0248/0249) for perf instead. */
++	{
++		uint32_t seq = gpu_cp_seq;
++		bool ok = gpu_ring_wait_idle(gpu_core, "submit");
++		lck_mtx_unlock(gpu_lock);
++		return ok ? seq : 0;
++	}
+ }
+ 
+ bool
+ sweet_gpu_fence_done(uint32_t fence)
+ {
+ 	if (!gpu_live || fence == 0) {
+ 		return false;
+ 	}
+ 	return *(volatile uint32_t *)(gpu_blob + GPU_CP_SCRATCH + GPU_CP_SCRATCH_FENCE) >= fence;
+ }
+@@ -2806,39 +2834,25 @@ gpu_client_gem_submit(struct sweet_gpu_gem_submit *arg)
+ 	if ((arg->offset & 3u) || arg->dwords == 0) {
+ 		return EINVAL;
+ 	}
+ 	if (arg->offset >= bo->size || arg->dwords * 4u > bo->size - arg->offset) {
+ 		return EINVAL;
+ 	}
+-	/* Async submit: queue IB + fence and return immediately. The caller
+-	 * waits on the fence via the WAIT ioctl. This avoids a synchronous
+-	 * ring-idle poll+printf per submission. */
++	/* Serialized synchronous submit: 0247's async path caused GPU hangs
++	 * (VFD/PC_DCALL stuck) under real CoreAnimation workloads. The perf win
++	 * comes from 0248/0249 (log-spam removal), not from async submission.
++	 * Keep the lock to prevent ring/wptr/seq corruption across threads. */
+ 	{
+-		vm_offset_t ring = gpu_blob + GPU_CP_RING;
+-		uint32_t space;
+-		uint32_t rptr = gpu_cp_rd(gpu_core, A6XX_CP_RB_RPTR);
+-		uint32_t ring_dwords = GPU_CP_RING_BYTES / 4;
+-		space = (rptr + ring_dwords - gpu_cp_wptr - 1) % ring_dwords;
+-		if (space < 16) {
+-			/* Ring nearly full: wait for some drain. */
+-			if (!gpu_ring_wait_idle(gpu_core, "submit ring-full")) {
+-				return EIO;
+-			}
+-		}
+-		gpu_ring_emit(ring, gpu_pkt7(GPU_CP_INDIRECT_BUFFER_PFE, 3));
+-		gpu_ring_emit(ring, bo->va + arg->offset);
+-		gpu_ring_emit(ring, 0);
+-		gpu_ring_emit(ring, arg->dwords);
+-		gpu_ring_emit(ring, gpu_pkt7(GPU_CP_EVENT_WRITE, 4));
+-		gpu_ring_emit(ring, GPU_CP_CACHE_FLUSH_TS);
+-		gpu_ring_emit(ring, (uint32_t)(GPU_VA_CP_SCRATCH + GPU_CP_SCRATCH_FENCE));
+-		gpu_ring_emit(ring, 0);
+-		gpu_ring_emit(ring, ++gpu_cp_seq);
+-		gpu_ring_flush(gpu_core, gpu_cp_wptr);
+-	}
+-	gpu_last_fence = gpu_cp_seq;
+-	arg->fence = gpu_last_fence;
+-	return 0;
++		uint64_t iova = bo->va + arg->offset;
++		uint32_t dwords = arg->dwords;
++		uint32_t fence = sweet_gpu_submit(&iova, &dwords, 1);
++		if (fence == 0) {
++			return EIO;
++		}
++		gpu_last_fence = fence;
++		arg->fence = fence;
++	}
++	return 0;
+ }
+ 
+ static int
+ gpu_client_wait(struct sweet_gpu_wait *arg)
