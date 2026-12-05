@@ -1,0 +1,89 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 0000000..0000000 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -505,7 +505,7 @@
+ 
+ /* GPU address space (stage 8f): all of L1[2], first fit, a guard page between buffers. */
+ #define GPU_VA_BYTES       0x40000000ull        /* 1 GiB */
+-#define GPU_VA_EXTENTS     32u
++#define GPU_VA_EXTENTS     256u
+ #define GPU_PTE_TABLES     512u                 /* 2 MiB each: the whole 1 GiB client range */
+ 
+ struct gpu_va_extent {
+@@ -2330,15 +2330,72 @@
+ gpu_va_give(uint64_t off, uint64_t size)
+ {
+ 	size += 0x1000;                 /* the guard page goes with it */
++	/* Merge into an adjacent extent first (prevents fragmentation). */
++	int merged_into = -1;
+ 	for (unsigned i = 0; i < GPU_VA_EXTENTS; i++) {
+ 		if (gpu_va_free[i].size == 0) {
++			continue;
++		}
++		uint64_t e_end = gpu_va_free[i].off + gpu_va_free[i].size;
++		if (e_end == off) {
++			gpu_va_free[i].size += size;
++			merged_into = (int)i;
++			break;
++		}
++		if (gpu_va_free[i].off == off + size) {
+ 			gpu_va_free[i].off = off;
+-			gpu_va_free[i].size = size;
++			gpu_va_free[i].size += size;
++			merged_into = (int)i;
++			break;
++		}
++	}
++	if (merged_into < 0) {
++		/* No adjacent extent: need a fresh slot. */
++		for (unsigned i = 0; i < GPU_VA_EXTENTS; i++) {
++			if (gpu_va_free[i].size == 0) {
++				gpu_va_free[i].off = off;
++				gpu_va_free[i].size = size;
++				merged_into = (int)i;
++				break;
++			}
++		}
++		if (merged_into < 0) {
++			printf("SWEET GPU: va free table full, %#llx (%llu bytes) left unused\n",
++			    (unsigned long long)(GPU_VA_BASE + off), (unsigned long long)size);
+ 			return;
+ 		}
+ 	}
+-	printf("SWEET GPU: va free table full, %#llx (%llu bytes) left unused\n",
+-	    (unsigned long long)(GPU_VA_BASE + off), (unsigned long long)size);
++	/* Coalesce: merged extent may now touch another. */
++	for (bool merged = true; merged;) {
++		merged = false;
++		for (unsigned i = 0; i < GPU_VA_EXTENTS && !merged; i++) {
++			if (gpu_va_free[i].size == 0) {
++				continue;
++			}
++			uint64_t i_end = gpu_va_free[i].off + gpu_va_free[i].size;
++			for (unsigned j = i + 1; j < GPU_VA_EXTENTS; j++) {
++				if (gpu_va_free[j].size == 0) {
++					continue;
++				}
++				uint64_t j_end = gpu_va_free[j].off + gpu_va_free[j].size;
++				if (i_end == gpu_va_free[j].off) {
++					gpu_va_free[i].size += gpu_va_free[j].size;
++					gpu_va_free[j].off = 0;
++					gpu_va_free[j].size = 0;
++					merged = true;
++					break;
++				}
++				if (j_end == gpu_va_free[i].off) {
++					gpu_va_free[i].off = gpu_va_free[j].off;
++					gpu_va_free[i].size += gpu_va_free[j].size;
++					gpu_va_free[j].off = 0;
++					gpu_va_free[j].size = 0;
++					merged = true;
++					break;
++				}
++			}
++		}
++	}
+ }
+ 
+ /* The L3 serving a 2 MiB chunk, taken from the pool on first touch. */
