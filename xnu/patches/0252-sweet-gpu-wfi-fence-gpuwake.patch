@@ -1,0 +1,70 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 0000000..0000000 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -350,6 +350,7 @@
+ /* stage 7b: PM4 opcodes and the interrupt registers the submission touches */
+ #define A6XX_RBBM_STATUS        0x0210u   /* byte 0x840, the read that answers 0x1 */
+ #define GPU_CP_NOP             16u
++#define GPU_CP_WAIT_FOR_IDLE   38u     /* 0x26: drain pipeline before cache flush / fence */
+ #define GPU_CP_ME_INIT         72u
+ #define GPU_CP_MEM_WRITE       61u
+ #define GPU_CP_EVENT_WRITE     70u
+@@ -1919,6 +1920,9 @@
+ 	gpu_ring_emit(blob + GPU_CP_RING, ib_va);
+ 	gpu_ring_emit(blob + GPU_CP_RING, 0);
+ 	gpu_ring_emit(blob + GPU_CP_RING, ib_dwords);
++	/* Drain the pipeline before the fence flush: CACHE_FLUSH_TS can wedge
++	 * the CP if issued while blocks are still settling (intermittent hang). */
++	gpu_ring_emit(blob + GPU_CP_RING, gpu_pkt7(GPU_CP_WAIT_FOR_IDLE, 0));
+ 	gpu_ring_emit(blob + GPU_CP_RING, gpu_pkt7(GPU_CP_EVENT_WRITE, 4));
+ 	gpu_ring_emit(blob + GPU_CP_RING, GPU_CP_CACHE_FLUSH_TS);
+ 	gpu_ring_emit(blob + GPU_CP_RING, (uint32_t)(GPU_VA_CP_SCRATCH + GPU_CP_SCRATCH_FENCE));
+@@ -2662,9 +2666,10 @@
+ 	{
+ 		static int wake = -1;
+ 		static bool reported;
++		static vm_offset_t wake_cc;
+ 
+ 		if (wake < 0) {
+-			int v = 0;
++			int v = 1; /* default on: prevent GMU GX collapse between submits */
+ 
+ 			PE_parse_boot_argn("gpuwake", &v, sizeof(v));
+ 			wake = (v != 0);
+@@ -2674,15 +2679,22 @@
+ 			gpu_report_rail("first client submission");
+ 		}
+ 		if (wake && hfi_gmu != 0) {
+-			(void)gpu_gx_rail_on(hfi_gmu);
+-			(void)gpu_sptprac_on(hfi_gmu);
++			if (wake_cc == 0) {
++				wake_cc = ml_io_map(GPU_CC, 0x10000);
++			}
++			uint32_t gx = (wake_cc != 0) ? gpu_rd_quiet(wake_cc, 0x100cu) : 0;
++			if ((gx & (1u << 31)) == 0) {
++				/* GX collapsed: re-vote rail + SPTPRAC (expensive but rare). */
++				(void)gpu_gx_rail_on(hfi_gmu);
++				(void)gpu_sptprac_on(hfi_gmu);
++			}
+ 		}
+ 	}
+ 	gpu_lock_init();
+ 	lck_mtx_lock(gpu_lock);
+ 	{
+ 		uint32_t ring_dwords = GPU_CP_RING_BYTES / 4;
+-		uint32_t need = count * 4u + 5u;
++		uint32_t need = count * 4u + 6u; /* IBs + WFI + EVENT_WRITE */
+ 		uint32_t rptr = gpu_cp_rd(gpu_core, A6XX_CP_RB_RPTR);
+ 		uint32_t space = (rptr + ring_dwords - gpu_cp_wptr - 1) % ring_dwords;
+ 		if (space < need + 16) {
+@@ -2700,6 +2712,9 @@
+ 		gpu_ring_emit(gpu_blob + GPU_CP_RING, (uint32_t)(ib_iova[i] >> 32));
+ 		gpu_ring_emit(gpu_blob + GPU_CP_RING, ib_dwords[i]);
+ 	}
++	/* Drain the pipeline before the fence flush: CACHE_FLUSH_TS can wedge
++	 * the CP if issued while blocks are still settling (intermittent hang). */
++	gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_WAIT_FOR_IDLE, 0));
+ 	gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_EVENT_WRITE, 4));
+ 	gpu_ring_emit(gpu_blob + GPU_CP_RING, GPU_CP_CACHE_FLUSH_TS);
+ 	gpu_ring_emit(gpu_blob + GPU_CP_RING,
