@@ -1,0 +1,69 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 0ba5a05..40149fb 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2608,18 +2608,25 @@ sweet_gpu_vm_unmap(uint64_t iova, uint64_t size)
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	gpu_tlb_invalidate();
+ }
+ 
+-/* Their buffers are cacheable IOBufferMemoryDescriptors and this is dc civac over the
+- * kernel alias; ours are uncached, so the barrier is the whole story - but keep the
+- * prototype they call. */
++/* Clean+invalidate the kernel's cached alias of a BO. BO memory is an
++ * IOBufferMemoryDescriptor (cached kernel VA) even when userspace maps it WC;
++ * the GPU DMAs to/from RAM, so the CPU cache must be kept in sync. */
+ void
+ sweet_gpu_cache_sync(void *va, size_t len)
+ {
+-	(void)va;
+-	(void)len;
++	uintptr_t p = (uintptr_t)va & ~(uintptr_t)63;
++	uintptr_t end = (uintptr_t)va + len;
++
++	if (va == NULL || len == 0) {
++		return;
++	}
++	for (; p < end; p += 64) {
++		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+ /* One CP_INDIRECT_BUFFER per command buffer, then the CACHE_FLUSH_TS fence - Linux's
+  * a6xx_submit tail, which is what their submit path hands us. */
+@@ -2725,17 +2732,29 @@ sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned co
+ 	    (uint32_t)(GPU_VA_CP_SCRATCH + GPU_CP_SCRATCH_FENCE));
+ 	gpu_ring_emit(gpu_blob + GPU_CP_RING, 0);
+ 	gpu_ring_emit(gpu_blob + GPU_CP_RING, ++gpu_cp_seq);
+ 	gpu_last_fence = gpu_cp_seq;
+ 	gpu_ring_flush(gpu_core, gpu_cp_wptr);
+-	/* Synchronous: wait for ring drain (CP consumed IB + EVENT_WRITE).
+-	 * 0247 tried async submit but that exposed GPU hangs under real
+-	 * CoreAnimation workloads; keep the lock (prevents ring corruption)
+-	 * and the log-spam removals (0248/0249) for perf instead. */
++	/* Wait for ring drain, then for the actual fence value. RPTR==WPTR
++	 * only means the CP consumed the ring packets; the GPU may still be
++	 * executing the draw and the CACHE_FLUSH_TS fence may not have been
++	 * written yet. Returning before the fence makes userspace read or
++	 * present surfaces that are only partially rendered (missing/shifted
++	 * rectangles, split frames). */
+ 	{
+ 		uint32_t seq = gpu_cp_seq;
+ 		bool ok = gpu_ring_wait_idle(gpu_core, "submit");
++		if (ok) {
++			ok = gpu_cp_wait_fence(gpu_blob, seq, 2000);
++			if (!ok) {
++				printf("SWEET GPU: cp submit: fence %u not written after ring idle "
++				    "(rptr %u wptr %u status %#x status3 %#x)\n",
++				    seq, gpu_cp_rd(gpu_core, A6XX_CP_RB_RPTR), gpu_cp_wptr,
++				    gpu_cp_rd(gpu_core, A6XX_RBBM_STATUS),
++				    gpu_cp_rd(gpu_core, A6XX_RBBM_STATUS3));
++			}
++		}
+ 		lck_mtx_unlock(gpu_lock);
+ 		return ok ? seq : 0;
+ 	}
+ }
+ 
