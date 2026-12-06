@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 0000000..0000000 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2666,22 +2666,31 @@
+ 	{
+ 		static int wake = -1;
+ 		static bool reported;
++		static vm_offset_t wake_cc;
+ 
+ 		if (wake < 0) {
+-			int v = 1; /* default on: prevent GMU GX collapse between submits */
++			int v = 1; /* default 1: re-vote when GX collapsed; 2 = always */
+ 
+ 			PE_parse_boot_argn("gpuwake", &v, sizeof(v));
+-			wake = (v != 0);
++			wake = v;
+ 		}
+ 		if (!reported) {
+ 			reported = true;
+ 			gpu_report_rail("first client submission");
+ 		}
+-		if (wake && hfi_gmu != 0) {
+-			/* Always re-vote (fast when already acked): GX can be marginal
+-			 * without GDSCR bit 31 dropping, and GMU IFPC can wedge mid-IB. */
+-			(void)gpu_gx_rail_on(hfi_gmu);
+-			(void)gpu_sptprac_on(hfi_gmu);
++		if (wake > 0 && hfi_gmu != 0) {
++			bool need = (wake >= 2);
++			if (!need) {
++				if (wake_cc == 0) {
++					wake_cc = ml_io_map(GPU_CC, 0x10000);
++				}
++				uint32_t gx = (wake_cc != 0) ? gpu_rd_quiet(wake_cc, 0x100cu) : 0;
++				need = ((gx & (1u << 31)) == 0);
++			}
++			if (need) {
++				(void)gpu_gx_rail_on(hfi_gmu);
++				(void)gpu_sptprac_on(hfi_gmu);
++			}
+ 		}
+ 	}
+ 	gpu_lock_init();
