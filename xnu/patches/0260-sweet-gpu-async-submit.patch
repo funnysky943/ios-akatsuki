@@ -1,0 +1,101 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1940,7 +1940,7 @@
+ 	volatile uint32_t *ts = (volatile uint32_t *)(blob + GPU_CP_SCRATCH + GPU_CP_SCRATCH_FENCE);
+ 
+ 	for (unsigned i = 0; i < ms; i++) {
+-		if (*ts == seq) {
++		if (*ts >= seq) {
+ 			return true;
+ 		}
+ 		gpu_wait_ms(1);
+@@ -2709,7 +2709,7 @@
+ 	lck_mtx_lock(gpu_lock);
+ 	{
+ 		uint32_t ring_dwords = GPU_CP_RING_BYTES / 4;
+-		uint32_t need = count * 4u + 6u; /* IBs + WFI + EVENT_WRITE */
++		uint32_t need = count * 4u + 10u; /* CCU inv + IBs + WFI + EVENT_WRITE */
+ 		uint32_t rptr = gpu_cp_rd(gpu_core, A6XX_CP_RB_RPTR);
+ 		uint32_t space = (rptr + ring_dwords - gpu_cp_wptr - 1) % ring_dwords;
+ 		if (space < need + 16) {
+@@ -2721,6 +2721,12 @@
+ 			}
+ 		}
+ 	}
++	/* Invalidate CCU depth/color caches before rendering to avoid stale
++	 * tile data causing missing/displaced rectangles or color glitches. */
++	gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_EVENT_WRITE, 1));
++	gpu_ring_emit(gpu_blob + GPU_CP_RING, 0x18u); /* PC_CCU_INVALIDATE_DEPTH */
++	gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_EVENT_WRITE, 1));
++	gpu_ring_emit(gpu_blob + GPU_CP_RING, 0x19u); /* PC_CCU_INVALIDATE_COLOR */
+ 	for (unsigned i = 0; i < count; i++) {
+ 		gpu_ring_emit(gpu_blob + GPU_CP_RING, gpu_pkt7(GPU_CP_INDIRECT_BUFFER_PFE, 3));
+ 		gpu_ring_emit(gpu_blob + GPU_CP_RING, (uint32_t)ib_iova[i]);
+@@ -2738,27 +2744,16 @@
+ 	gpu_ring_emit(gpu_blob + GPU_CP_RING, ++gpu_cp_seq);
+ 	gpu_last_fence = gpu_cp_seq;
+ 	gpu_ring_flush(gpu_core, gpu_cp_wptr);
+-	/* Wait for ring drain, then for the actual fence value. RPTR==WPTR
+-	 * only means the CP consumed the ring packets; the GPU may still be
+-	 * executing the draw and the CACHE_FLUSH_TS fence may not have been
+-	 * written yet. Returning before the fence makes userspace read or
+-	 * present surfaces that are only partially rendered (missing/shifted
+-	 * rectangles, split frames). */
++	/*
++	 * Return the fence immediately (async submit). The caller waits via
++	 * WAIT_FENCE/CPU_PREP/BO_SYNC. Blocking here serialized every submit
++	 * behind full GPU completion and killed frame rate. The ring lock above
++	 * prevents ring corruption (the 0247 async attempt lacked it).
++	 */
+ 	{
+ 		uint32_t seq = gpu_cp_seq;
+-		bool ok = gpu_ring_wait_idle(gpu_core, "submit");
+-		if (ok) {
+-			ok = gpu_cp_wait_fence(gpu_blob, seq, 2000);
+-			if (!ok) {
+-				printf("SWEET GPU: cp submit: fence %u not written after ring idle "
+-				    "(rptr %u wptr %u status %#x status3 %#x)\n",
+-				    seq, gpu_cp_rd(gpu_core, A6XX_CP_RB_RPTR), gpu_cp_wptr,
+-				    gpu_cp_rd(gpu_core, A6XX_RBBM_STATUS),
+-				    gpu_cp_rd(gpu_core, A6XX_RBBM_STATUS3));
+-			}
+-		}
+ 		lck_mtx_unlock(gpu_lock);
+-		return ok ? seq : 0;
++		return seq;
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -455,6 +455,9 @@
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++extern "C" bool sweet_gpu_fence_done(uint32_t fence);
++extern "C" uint32_t sweet_gpu_fence_last(void);
++
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
+  * A swap only records the frame: copying 10 MB into the panel on every
+@@ -505,6 +508,18 @@
+ 		}
+ 	}
+ 
++	/*
++	 * Async submit means the GPU may still be rendering the surfaces we're
++	 * about to copy. Wait for the last submitted fence (bounded) so we don't
++	 * present a half-drawn frame (missing/displaced rectangles, split frames).
++	 */
++	{
++		uint32_t last = sweet_gpu_fence_last();
++		for (int i = 0; last != 0 && sweet_gpu_ready() && i < 50 && !sweet_gpu_fence_done(last); i++) {
++			IOSleep(1);
++		}
++	}
++
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
