@@ -20,11 +20,14 @@ diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -600,16 +600,13 @@
+@@ -600,19 +600,13 @@
  		}
  		return;
  	}
--	/* Program new source and flush. dpuFlipSetup() drained any pending flush. */
+-	/* Ensure the previous flush completed so the old buffer is no longer latched. */
+-	for (int i = 0; i < 10000 && (fDpuCtl[0x18 / 4] & 1) != 0; i++) {
+-		IODelay(10);
+-	}
 +	/* Program new source and flush. Don't block the vsync workloop waiting
 +	 * for latch; the old surface remains retained until the next flip. */
  	__asm__ volatile("dsb sy" ::: "memory");
@@ -32,14 +35,14 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	__asm__ volatile("dsb sy" ::: "memory");
  	fDpuCtl[0x18 / 4] = 1; /* flush VIG0 */
  	__asm__ volatile("dsb sy" ::: "memory");
--	/* Wait for latch so the previous surface is no longer being scanned. */
+-	/* Wait for latch so we can safely release the previous surface. */
 -	for (int i = 0; i < 10000 && (fDpuCtl[0x18 / 4] & 1) != 0; i++) {
 -		IODelay(10);
 -	}
  	fScanoutPhys = phys;
  	if (surface != NULL) {
  		surface->retain();
-@@ -670,13 +667,12 @@
+@@ -673,13 +667,12 @@
  
  	/*
  	 * Async submit means the GPU may still be rendering the surfaces we're
