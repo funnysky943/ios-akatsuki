@@ -1,0 +1,83 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -219,10 +219,11 @@
+ 	static const uint64_t bases[2] = { 0x17d43000ull, 0x17d45800ull };
+ 	static const char *names[2] = { "little", "big" };
+ 	extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t) __asm__("_ml_io_map");
+-	int want = 0;
++	int want = 1; /* default on for perf; sweet_cpumax=0 to disable */
+ 
+ 	PE_parse_boot_argn("sweet_cpumax", &want, sizeof(want));
+ 	if (!want) {
++		IOLog("SWEET FB: cpumax disabled by boot-arg\n");
+ 		return;
+ 	}
+ 	for (int d = 0; d < 2; d++) {
+@@ -434,6 +435,8 @@
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
+ 			}
++			/* DPU scans physical RAM; clean CPU-written fade. */
++			sweet_fb_dcache_clean((void *)fb->fPixels, (uint64_t)fb->fRowBytes * (uint64_t)fb->fHeight);
+ 		}
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+@@ -600,8 +603,12 @@
+ 		}
+ 		return;
+ 	}
+-	/* Program new source and flush. Don't block the vsync workloop waiting
+-	 * for latch; the old surface remains retained until the next flip. */
++	/* If previous flush is still pending, wait briefly (don't stall workloop). */
++	for (int i = 0; i < 200 && (fDpuCtl[0x18 / 4] & 1) != 0; i++) {
++		IODelay(10);
++	}
++	/* Program new source and flush. The old surface remains retained until
++	 * the next flip, so we don't need to wait for latch. */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fDpuPipe[0x14 / 4] = phys;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -614,6 +621,12 @@
+ 	old = fScanoutSurface;
+ 	fScanoutSurface = surface;
+ 	OSSafeReleaseNULL(old);
++	{
++		static uint32_t flipCount = 0;
++		if ((++flipCount % 300) == 0) {
++			IOLog("SWEET FB: DPU flip %u (phys=%#x)\n", flipCount, phys);
++		}
++	}
+ }
+ 
+ /*
+@@ -725,6 +738,8 @@
+ 		/* Not a zero-copy frame: fall through to CPU copy into boot buffer. */
+ 	}
+ 
++	int32_t dirty_y0 = (int32_t)fHeight;
++	int32_t dirty_y1 = 0;
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -808,6 +823,8 @@
+ 			 */
+ 			sweet_fb_dcache_inval((void *)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
+ 			    (uint64_t)s->bytesPerRow * (uint64_t)h);
++			if (dy < dirty_y0) dirty_y0 = dy;
++			if (dy + h > dirty_y1) dirty_y1 = dy + h;
+ 			/* First presents only: say whether the surface has any colour in
+ 			 * it at all. A black panel cannot tell "the GUI is black" from
+ 			 * "the GUI never arrived"; this can. */
+@@ -868,6 +885,11 @@
+ 		}
+ 		s->release();
+ 	}
++	if (dirty_y1 > dirty_y0) {
++		/* CPU wrote boot FB; DPU reads physical RAM. Clean dcache so scanout sees it. */
++		sweet_fb_dcache_clean((void *)(fPixels + (uint64_t)dirty_y0 * fRowBytes),
++		    (uint64_t)(dirty_y1 - dirty_y0) * (uint64_t)fRowBytes);
++	}
+ 	if (fDpuFlipOn && fScanoutPhys != (uint32_t)fPhys) {
+ 		dpuFlipTo((uint32_t)fPhys, NULL);
+ 	}

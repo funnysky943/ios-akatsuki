@@ -1,0 +1,31 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -3562,8 +3562,17 @@
+ 	uint16_t gfx[16], mx[16], cx[16];
+ 	uint32_t a = 0;
+ 	unsigned ngfx = 0, nmx = 0, ncx = 0;
+-	const uint32_t boot_vlvl = 64;            /* 257 MHz, initial-pwrlevel 6 */
++	uint32_t want_mhz = 710;
++	uint32_t boot_vlvl = 416;            /* default max perf (was 257/64) */
+ 	unsigned gi = 0, mi = 0;
++
++	PE_parse_boot_argn("sweet_gpuclk", &want_mhz, sizeof(want_mhz));
++	for (unsigned i = 1; i < sizeof(levels) / sizeof(levels[0]); i++) {
++		if (levels[i].mhz == want_mhz) {
++			boot_vlvl = levels[i].vlvl;
++			break;
++		}
++	}
+ 
+ 	if (gpu_cmddb_lookup("gfx.lvl", &a, gfx, 16) != (int)GPU_CMDDB_SLAVE_ARC ||
+ 	    gpu_cmddb_lookup("mx.lvl", &a, mx, 16) != (int)GPU_CMDDB_SLAVE_ARC) {
+@@ -3597,7 +3606,7 @@
+ 		    boot_vlvl, gi, ngfx, mi, nmx);
+ 		return false;
+ 	}
+-	printf("SWEET GPU: GX rail at 257 MHz (VLVL %u): gfx ARC %u, mx ARC %u\n", boot_vlvl, gi, mi);
++	printf("SWEET GPU: GX rail at %u MHz (VLVL %u): gfx ARC %u, mx ARC %u\n", want_mhz, boot_vlvl, gi, mi);
+ 	(void)levels;
+ 
+ 	gpu_probe_wr("gmu boot slumber opt", gmu, GPU_GMU_BOOT_SLUMBER, 0);
