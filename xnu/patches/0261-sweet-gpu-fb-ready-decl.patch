@@ -1,0 +1,11 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -457,6 +457,7 @@
+ 
+ extern "C" bool sweet_gpu_fence_done(uint32_t fence);
+ extern "C" uint32_t sweet_gpu_fence_last(void);
++extern "C" bool sweet_gpu_ready(void);
+ 
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
