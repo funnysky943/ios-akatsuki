@@ -1,0 +1,37 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 0000000..0000000 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -840,6 +840,7 @@
+ #define GPU_GMU_GX_VOTE_IDX   0x8fe4u   /* 0x23f9 */
+ #define GPU_GMU_MX_VOTE_IDX   0x8fe8u   /* 0x23fa */
+ #define GPU_OOB_BOOT_SLUMBER  6u        /* set bit 22, ack bit 30 */
++#define GPU_OOB_GPU           0u        /* set bit 16, ack bit 24: keep GPU active */
+ #define GPU_RSCC(off)         (0x23000u + 4u * (off))
+ #define GPU_PDCR(off)         (4u * (off))
+ 
+@@ -3559,6 +3560,24 @@
+ 	    ok ? "acknowledged" : "TIMED OUT", info, gpu_rd_quiet(gmu, 0x143b0u),
+ 	    gpu_rd_quiet(gmu, GPU_GMU_SPTPRAC_STATUS));
+ 	gpu_wr_quiet(gmu, GPU_GMU_GMU2HOST_CLR, 1u << (GPU_OOB_BOOT_SLUMBER + 24));
++
++	/* Keep GPU marked active so GMU firmware does not IFPC/slumber-collapse
++	 * GX mid-submit (intermittent VFD/CP hangs with GX reported "up"). */
++	{
++		gpu_probe_wr("gmu oob gpu", gmu, GPU_GMU_HOST2GMU_SET, 1u << (GPU_OOB_GPU + 16));
++		bool gok = false;
++		uint32_t ginfo = 0;
++		for (int i = 0; i < 100; i++) {
++			ginfo = gpu_rd_quiet(gmu, GPU_GMU_GMU2HOST_INFO);
++			if (ginfo & (1u << (GPU_OOB_GPU + 24))) {
++				gok = true;
++				break;
++			}
++			gpu_wait_ms(1);
++		}
++		printf("SWEET GPU: OOB gpu: %s (INTR_INFO %#x)\n", gok ? "acknowledged" : "TIMED OUT", ginfo);
++		gpu_wr_quiet(gmu, GPU_GMU_GMU2HOST_CLR, 1u << (GPU_OOB_GPU + 24));
++	}
+ 	return ok;
+ }
+ 
