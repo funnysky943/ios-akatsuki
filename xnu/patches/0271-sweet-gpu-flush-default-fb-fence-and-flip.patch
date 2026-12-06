@@ -1,0 +1,57 @@
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -1195,12 +1195,13 @@
+ 		 * (relocs) and must be flushed. Data BOs may also be CPU-written, but
+ 		 * flushing every BO in every submit is very expensive (10MB+ per frame).
+ 		 *
+-		 * gpu_flushsubmit: 0=smart (cmd BOs only, default), 1=none, 2=all BOs.
++		 * gpu_flushsubmit: 0=smart (cmd BOs only), 1=none, 2=all BOs (default).
++		 * Default is 2 (safe): CPU-written data BOs can otherwise cause artifacts.
+ 		 * Legacy gpu_noflushsubmit=1 forces mode 1.
+ 		 */
+ 		static int flush_mode = -1;
+ 		if (flush_mode < 0) {
+-			flush_mode = 0;
++			flush_mode = 2;
+ 			PE_parse_boot_argn("gpu_flushsubmit", &flush_mode, sizeof(flush_mode));
+ 			int no_flush = 0;
+ 			if (PE_parse_boot_argn("gpu_noflushsubmit", &no_flush, sizeof(no_flush)) && no_flush) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -600,16 +600,13 @@
+ 		}
+ 		return;
+ 	}
+-	/* Program new source and flush. dpuFlipSetup() drained any pending flush. */
++	/* Program new source and flush. Don't block the vsync workloop waiting
++	 * for latch; the old surface remains retained until the next flip. */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fDpuPipe[0x14 / 4] = phys;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fDpuCtl[0x18 / 4] = 1; /* flush VIG0 */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	/* Wait for latch so the previous surface is no longer being scanned. */
+-	for (int i = 0; i < 10000 && (fDpuCtl[0x18 / 4] & 1) != 0; i++) {
+-		IODelay(10);
+-	}
+ 	fScanoutPhys = phys;
+ 	if (surface != NULL) {
+ 		surface->retain();
+@@ -670,13 +667,12 @@
+ 
+ 	/*
+ 	 * Async submit means the GPU may still be rendering the surfaces we're
+-	 * about to copy. Wait briefly for the last fence so we don't copy a
+-	 * half-rendered frame, but cap at 4ms to keep the vsync timer responsive.
++	 * about to copy/scanout. Wait for the last fence to avoid artifacts.
+ 	 */
+ 	{
+ 		uint32_t last = sweet_gpu_fence_last();
+ 		if (last != 0 && sweet_gpu_ready()) {
+-			for (int i = 0; i < 4 && !sweet_gpu_fence_done(last); i++) {
++			for (int i = 0; i < 16 && !sweet_gpu_fence_done(last); i++) {
+ 				IOSleep(1);
+ 			}
+ 		}
