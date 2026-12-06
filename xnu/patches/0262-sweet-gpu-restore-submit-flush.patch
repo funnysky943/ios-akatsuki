@@ -1,0 +1,35 @@
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -1143,12 +1143,26 @@
+ 	}
+ 	{
+ 		/*
+-		 * Command buffers were already flushed above (after reloc patching).
+-		 * Do NOT flush every BO here: on a real UI workload that means tens of
+-		 * MB of dc civac per submit and kills frame rate. CPU-written BOs are
+-		 * made visible via CPU_PREP/BO_SYNC; GPU-written BOs are invalidated on
+-		 * the read side.
++		 * Flush BOs the CPU may have written (command buffers after reloc
++		 * patching, plus data BOs the userspace didn't CPU_PREP). Without
++		 * this the GPU can read stale cached lines and render corrupted
++		 * frames. The 0259 removal was wrong: command buffers were NOT
++		 * flushed above. dc cvac (clean-only) keeps CPU caches warm.
++		 * Disable with gpu_noflushsubmit=1 only for perf experiments.
+ 		 */
++		static int no_flush_submit = -1;
++		if (no_flush_submit < 0) {
++			no_flush_submit = 0;
++			PE_parse_boot_argn("gpu_noflushsubmit", &no_flush_submit, sizeof(no_flush_submit));
++		}
++		if (!no_flush_submit) {
++			for (uint32_t i = 0; i < r->nr_bos; i++) {
++				struct sweet_gem *g = objs[i];
++				if (g->kva != NULL && g->size != 0) {
++					sweet_gpu_flush_kva(g->kva, g->size);
++				}
++			}
++		}
+ 		uint32_t fence = sweet_gpu_submit(ib, ibn, r->nr_cmds);
+ 		if (fence == 0) {
+ 			ret = kIOReturnNoResources;
