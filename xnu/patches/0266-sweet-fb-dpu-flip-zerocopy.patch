@@ -1,0 +1,213 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -123,12 +123,20 @@
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	volatile uint32_t *fDpuPipe;   /* VIG0 SSPP (mdss+0x5000) */
++	volatile uint32_t *fDpuCtl;    /* CTL0 (mdss+0x2000) */
++	uint32_t      fDpuOrigPhys;   /* boot framebuffer phys DPU was scanning */
++	bool          fDpuFlipOn;     /* zero-copy DPU source flip enabled */
++	SweetSurface *fScanoutSurface;/* retained surface currently scanned by DPU */
++	uint32_t      fScanoutPhys;   /* current DPU SRC0_ADDR */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	bool dpuFlipSetup(void);
++	void dpuFlipTo(uint32_t phys, SweetSurface *surface);
+ };
+ 
+ /*
+@@ -236,6 +244,12 @@
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	fDpuPipe = NULL;
++	fDpuCtl = NULL;
++	fDpuOrigPhys = 0;
++	fDpuFlipOn = false;
++	fScanoutSurface = NULL;
++	fScanoutPhys = (uint32_t)fPhys;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+@@ -260,6 +274,7 @@
+ 	sweet_publish_scaler_stub(this);
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
++	dpuFlipSetup();
+ 	uint32_t accelOn = 1;
+ 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
+@@ -447,6 +462,103 @@
+ extern "C" bool sweet_gpu_ready(void);
+ 
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
++bool
++AppleCLCD::dpuFlipSetup(void)
++{
++	extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t) __asm__("_ml_io_map");
++	uint32_t flip = 0;
++
++	PE_parse_boot_argn("sweetfb_flip", &flip, sizeof(flip));
++	if (!flip) {
++		IOLog("SWEET FB: DPU flip disabled (sweetfb_flip=0)\n");
++		return false;
++	}
++	vm_offset_t mdss = ml_io_map(0x0ae00000ull, 0x10000);
++	if (mdss == 0) {
++		IOLog("SWEET FB: DPU flip: mdss map failed\n");
++		return false;
++	}
++	volatile uint32_t *top = (volatile uint32_t *)mdss;
++	if (top[0] != 0x40000001u) {
++		IOLog("SWEET FB: DPU flip: not DPU 4.0 (hw_version=%#x)\n", top[0]);
++		return false;
++	}
++	volatile uint32_t *pipe = (volatile uint32_t *)(mdss + 0x5000); /* VIG0 SSPP */
++	volatile uint32_t *ctl = (volatile uint32_t *)(mdss + 0x2000);  /* CTL0 */
++	uint32_t srcSize = pipe[0];
++	uint32_t srcAddr = pipe[0x14 / 4];
++	uint32_t stride = pipe[0x24 / 4];
++	uint32_t flush = ctl[0x18 / 4];
++
++	IOLog("SWEET FB: DPU flip probe: srcSize=%#x srcAddr=%#x stride=%u flush=%#x panel=%ux%u rowBytes=%u\n",
++	    srcSize, srcAddr, stride, flush, fWidth, fHeight, fRowBytes);
++	if (srcAddr == 0) {
++		IOLog("SWEET FB: DPU flip: no source address\n");
++		return false;
++	}
++	/* Wait for any pending flush so we start from a known state. */
++	for (int i = 0; i < 10000 && (ctl[0x18 / 4] & 1) != 0; i++) {
++		IODelay(10);
++	}
++	if ((ctl[0x18 / 4] & 1) != 0) {
++		IOLog("SWEET FB: DPU flip: flush stuck\n");
++		return false;
++	}
++	if (stride != fRowBytes) {
++		IOLog("SWEET FB: DPU flip: stride mismatch (dpu=%u fb=%u)\n", stride, fRowBytes);
++		/* Don't reject - some modes differ; we only direct-flip matching surfaces. */
++	}
++	fDpuPipe = pipe;
++	fDpuCtl = ctl;
++	fDpuOrigPhys = (uint32_t)fPhys;
++	fScanoutPhys = srcAddr;
++	fDpuFlipOn = (flip >= 2);
++	IOLog("SWEET FB: DPU flip %s (mode=%u orig=%#x current=%#x)\n",
++	    fDpuFlipOn ? "enabled" : "probe-only", flip, fDpuOrigPhys, srcAddr);
++	return fDpuFlipOn;
++}
++
++void
++AppleCLCD::dpuFlipTo(uint32_t phys, SweetSurface *surface)
++{
++	SweetSurface *old = NULL;
++
++	if (!fDpuFlipOn || fDpuPipe == NULL || fDpuCtl == NULL || phys == 0) {
++		return;
++	}
++	if (phys == fScanoutPhys) {
++		if (surface != fScanoutSurface) {
++			if (surface != NULL) {
++				surface->retain();
++			}
++			old = fScanoutSurface;
++			fScanoutSurface = surface;
++			OSSafeReleaseNULL(old);
++		}
++		return;
++	}
++	/* Ensure the previous flush completed so the old buffer is no longer latched. */
++	for (int i = 0; i < 10000 && (fDpuCtl[0x18 / 4] & 1) != 0; i++) {
++		IODelay(10);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	fDpuPipe[0x14 / 4] = phys;
++	__asm__ volatile("dsb sy" ::: "memory");
++	fDpuCtl[0x18 / 4] = 1; /* flush VIG0 */
++	__asm__ volatile("dsb sy" ::: "memory");
++	/* Wait for latch so we can safely release the previous surface. */
++	for (int i = 0; i < 10000 && (fDpuCtl[0x18 / 4] & 1) != 0; i++) {
++		IODelay(10);
++	}
++	fScanoutPhys = phys;
++	if (surface != NULL) {
++		surface->retain();
++	}
++	old = fScanoutSurface;
++	fScanoutSurface = surface;
++	OSSafeReleaseNULL(old);
++}
++
+ /*
+  * A swap only records the frame: copying 10 MB into the panel on every
+  * swap (backboardd presents at 60 Hz) took the whole CPU. The vsync timer
+@@ -510,6 +622,53 @@
+ 		}
+ 	}
+ 
++	/*
++	 * Zero-copy scanout (sweetfb_flip=2): if one full-screen BGRA surface
++	 * exactly matches the panel, flip the DPU source address to it instead of
++	 * copying 10 MB per frame. Fall back to the CPU copy path otherwise.
++	 */
++	if (fDpuFlipOn) {
++		int single = -1;
++		uint32_t nLayers = 0;
++		for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++			uint32_t lid = get32(rec, 0x54 + 4 * layer);
++			if ((mask & (1u << layer)) && lid != 0) {
++				single = (int)layer;
++				nLayers++;
++			}
++		}
++		if (nLayers == 1 && single >= 0) {
++			uint32_t lid = get32(rec, 0x54 + 4 * (uint32_t)single);
++			const uint8_t *sa = rec + 0x64 + 16 * (uint32_t)single;
++			const uint8_t *sb = rec + 0xc4 + 16 * (uint32_t)single;
++			int32_t ssx = (int32_t)get32(sa, 0), ssy = (int32_t)get32(sa, 4);
++			int32_t sdx = (int32_t)get32(sb, 0), sdy = (int32_t)get32(sb, 4);
++			int32_t sw = (int32_t)get32(sb, 8), sh = (int32_t)get32(sb, 12);
++			SweetSurface *ss = sweet_surface_copy(lid);
++			if (ss != NULL && ss != fSurface && ss->pixelFormat == SWEET_FB_FORMAT_BGRA &&
++			    (ss->bytesPerElement == 4 || ss->bytesPerElement == 0) &&
++			    ss->elementWidth == 1 && ss->elementHeight == 1 &&
++			    ss->memory != NULL && ss->width == fWidth && ss->height == fHeight &&
++			    ss->bytesPerRow == fRowBytes) {
++				if (sw <= 0 || sh <= 0) { sw = (int32_t)ss->width; sh = (int32_t)ss->height; }
++				if (ssx == 0 && ssy == 0 && sdx == fOffX && sdy == fOffY &&
++				    sw == (int32_t)fWidth && sh == (int32_t)fHeight) {
++					IOByteCount len = 0;
++					addr64_t phys = ss->memory->getPhysicalSegment((IOByteCount)ss->offset, &len, kIOMemoryMapperNone);
++					uint64_t need = (uint64_t)fRowBytes * (uint64_t)fHeight;
++					if (phys != 0 && phys <= 0xffffffffull && (phys & 0xfffull) == 0 && (uint64_t)len >= need) {
++						/* GPU wrote to RAM via SMMU; DPU reads RAM. No CPU cache copy needed. */
++						dpuFlipTo((uint32_t)phys, ss);
++						OSSafeReleaseNULL(ss);
++						return;
++					}
++				}
++			}
++			OSSafeReleaseNULL(ss);
++		}
++		/* Not a zero-copy frame: fall through to CPU copy into boot buffer. */
++	}
++
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -653,6 +812,9 @@
+ 		}
+ 		s->release();
+ 	}
++	if (fDpuFlipOn && fScanoutPhys != (uint32_t)fPhys) {
++		dpuFlipTo((uint32_t)fPhys, NULL);
++	}
+ }
+ 
+ bool
