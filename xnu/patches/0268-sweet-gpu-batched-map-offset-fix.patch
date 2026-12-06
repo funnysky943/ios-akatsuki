@@ -1,0 +1,21 @@
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -412,7 +412,7 @@
+ 			pa = slot->pa + mapped;
+ 		} else {
+ 			IOByteCount length = 0;
+-			pa = (uint64_t)slot->md->getPhysicalSegment((IOByteCount)(slot->offset + mapped), &length, kIOMemoryMapperNone);
++			pa = (uint64_t)slot->md->getPhysicalSegment((IOByteCount)mapped, &length, kIOMemoryMapperNone);
+ 			if ((uint64_t)length < seg) {
+ 				seg = (uint64_t)length;
+ 			}
+@@ -558,7 +558,7 @@
+ 						pa = g->pa + mapped;
+ 					} else {
+ 						IOByteCount length = 0;
+-						pa = (uint64_t)g->md->getPhysicalSegment((IOByteCount)(g->offset + mapped), &length, kIOMemoryMapperNone);
++						pa = (uint64_t)g->md->getPhysicalSegment((IOByteCount)mapped, &length, kIOMemoryMapperNone);
+ 						if ((uint64_t)length < seg) {
+ 							seg = (uint64_t)length;
+ 						}
