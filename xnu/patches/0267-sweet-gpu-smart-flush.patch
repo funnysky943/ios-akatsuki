@@ -1,0 +1,55 @@
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -1191,25 +1191,40 @@
+ 	}
+ 	{
+ 		/*
+-		 * Flush BOs the CPU may have written (command buffers after reloc
+-		 * patching, plus data BOs the userspace didn't CPU_PREP). Without
+-		 * this the GPU can read stale cached lines and render corrupted
+-		 * frames. The 0259 removal was wrong: command buffers were NOT
+-		 * flushed above. dc cvac (clean-only) keeps CPU caches warm.
+-		 * Disable with gpu_noflushsubmit=1 only for perf experiments.
++		 * Flush BOs the CPU may have written. Command buffers were CPU-patched
++		 * (relocs) and must be flushed. Data BOs may also be CPU-written, but
++		 * flushing every BO in every submit is very expensive (10MB+ per frame).
++		 *
++		 * gpu_flushsubmit: 0=smart (cmd BOs only, default), 1=none, 2=all BOs.
++		 * Legacy gpu_noflushsubmit=1 forces mode 1.
+ 		 */
+-		static int no_flush_submit = -1;
+-		if (no_flush_submit < 0) {
+-			no_flush_submit = 0;
+-			PE_parse_boot_argn("gpu_noflushsubmit", &no_flush_submit, sizeof(no_flush_submit));
++		static int flush_mode = -1;
++		if (flush_mode < 0) {
++			flush_mode = 0;
++			PE_parse_boot_argn("gpu_flushsubmit", &flush_mode, sizeof(flush_mode));
++			int no_flush = 0;
++			if (PE_parse_boot_argn("gpu_noflushsubmit", &no_flush, sizeof(no_flush)) && no_flush) {
++				flush_mode = 1;
++			}
+ 		}
+-		if (!no_flush_submit) {
++		if (flush_mode == 2) {
+ 			for (uint32_t i = 0; i < r->nr_bos; i++) {
+ 				struct sweet_gem *g = objs[i];
+ 				if (g->kva != NULL && g->size != 0) {
+ 					sweet_gpu_flush_kva(g->kva, g->size);
+ 				}
+ 			}
++		} else if (flush_mode == 0) {
++			/* Flush command buffers (CPU reloc-patched) - small and always needed. */
++			for (uint32_t i = 0; i < r->nr_cmds; i++) {
++				uint32_t idx = cmds[i].submit_idx;
++				if (idx < r->nr_bos) {
++					struct sweet_gem *g = objs[idx];
++					if (g->kva != NULL && g->size != 0) {
++						sweet_gpu_flush_kva(g->kva, g->size);
++					}
++				}
++			}
+ 		}
+ 		uint32_t fence = sweet_gpu_submit(ib, ibn, r->nr_cmds);
+ 		if (fence == 0) {
