@@ -1,0 +1,67 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -213,6 +213,55 @@
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++static void
++sweet_cpufreq_boost(void)
++{
++	static const uint64_t bases[2] = { 0x17d43000ull, 0x17d45800ull };
++	static const char *names[2] = { "little", "big" };
++	extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t) __asm__("_ml_io_map");
++	int want = 0;
++
++	PE_parse_boot_argn("sweet_cpumax", &want, sizeof(want));
++	if (!want) {
++		return;
++	}
++	for (int d = 0; d < 2; d++) {
++		vm_offset_t base = (vm_offset_t)ml_io_map(bases[d], 0x1000);
++		if (base == 0) {
++			IOLog("SWEET FB: cpufreq %s: map failed\n", names[d]);
++			continue;
++		}
++		volatile uint32_t *regs = (volatile uint32_t *)base;
++		uint32_t enable = regs[0x0 / 4];
++		uint32_t state = regs[0x920 / 4];
++		uint32_t rows = 0;
++		uint32_t max_mhz = 0;
++		uint32_t max_row = 0;
++
++		for (uint32_t row = 0; row < 40; row++) {
++			uint32_t lut = regs[(0x110 + 32 * row) / 4];
++			if (lut == 0) {
++				break;
++			}
++			rows = row + 1;
++			uint32_t mhz = (lut >> 30) ? (uint32_t)((lut & 0xffu) * 192u / 10u) : 300u;
++			if (mhz >= max_mhz) {
++				max_mhz = mhz;
++				max_row = row;
++			}
++		}
++		IOLog("SWEET FB: cpufreq %s: enable=%#x state=%u rows=%u max_row=%u max_mhz=%u\n",
++		    names[d], enable, state, rows, max_row, max_mhz);
++		if (rows > 0) {
++			regs[0x920 / 4] = max_row;
++			__asm__ volatile("dsb sy" ::: "memory");
++			IOSleep(2);
++			IOLog("SWEET FB: cpufreq %s: set row %u -> state now %u\n",
++			    names[d], max_row, regs[0x920 / 4]);
++		}
++	}
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -275,6 +324,7 @@
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	dpuFlipSetup();
++	sweet_cpufreq_boost();
+ 	uint32_t accelOn = 1;
+ 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
+ 	IOAcceleratorES *accel = accelOn ? OSTypeAlloc(IOAcceleratorES) : NULL;
