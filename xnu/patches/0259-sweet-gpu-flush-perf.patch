@@ -1,0 +1,136 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2526,17 +2526,21 @@
+ {
+ 	uintptr_t p = (uintptr_t)kva & ~(uintptr_t)63;
+ 	uintptr_t end = (uintptr_t)kva + size;
+ 
+ 	if (kva == NULL || size == 0) {
+ 		return;
+ 	}
+ 	for (; p < end; p += 64) {
+-		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++		/*
++		 * Clean to PoC only (CPU wrote -> GPU reads). dc civac also invalidates,
++		 * which thrashes the CPU cache on hot BOs (cmd buffers, uploads).
++		 */
++		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+ void
+ sweet_gpu_invalidate_kva(void *kva, uint64_t size)
+ {
+ 	uintptr_t p = (uintptr_t)kva & ~(uintptr_t)63;
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -1138,28 +1138,22 @@
+ 					}
+ 					at += 1 + cnt;
+ 				}
+ 			}
+ 		}
+ 	}
+ 	{
+ 		/*
+-		 * The CPU wrote command buffers/relocs via the cached kernel alias and
+-		 * userspace wrote BO contents via its cached mapping (same PIPT lines).
+-		 * The GPU reads via DMA from RAM, so dirty cache lines must be cleaned
+-		 * before submit. (civac also invalidates; after GPU writes the caller
+-		 * uses CPU_PREP/BO_SYNC to see results.)
++		 * Command buffers were already flushed above (after reloc patching).
++		 * Do NOT flush every BO here: on a real UI workload that means tens of
++		 * MB of dc civac per submit and kills frame rate. CPU-written BOs are
++		 * made visible via CPU_PREP/BO_SYNC; GPU-written BOs are invalidated on
++		 * the read side.
+ 		 */
+-		for (uint32_t i = 0; i < r->nr_bos; i++) {
+-			struct sweet_gem *g = objs[i];
+-			if (g->kva != NULL && g->size != 0) {
+-				sweet_gpu_flush_kva(g->kva, g->size);
+-			}
+-		}
+ 		uint32_t fence = sweet_gpu_submit(ib, ibn, r->nr_cmds);
+ 		if (fence == 0) {
+ 			ret = kIOReturnNoResources;
+ 			goto unlock;
+ 		}
+ 		for (uint32_t i = 0; i < r->nr_bos; i++) {
+ 			objs[i]->lastFence = fence;
+ 			objs[i]->submitted = true;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -243,17 +243,17 @@
+ 		OSSafeReleaseNULL(fWorkLoop);
+ 		return false;
+ 	}
+ 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
+ 	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
+-	uint32_t hz = 30;
++	uint32_t hz = 20;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
+@@ -435,16 +435,31 @@
+ 		return;
+ 	}
+ 	for (; p < end; p += 64) {
+ 		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/* CPU wrote this memory and DMA/display will read it; clean only. */
++static void
++sweet_fb_dcache_clean(void *addr, uint64_t size)
++{
++	uintptr_t p = (uintptr_t)addr & ~(uintptr_t)63;
++	uintptr_t end = (uintptr_t)addr + size;
++	if (addr == NULL || size == 0) {
++		return;
++	}
++	for (; p < end; p += 64) {
++		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
+  * A swap only records the frame: copying 10 MB into the panel on every
+  * swap (backboardd presents at 60 Hz) took the whole CPU. The vsync timer
+  * shows the latest frame every fFlushTicks ticks (boot-arg sweetfb_hz,
+  * default 30 Hz).
+  */
+ void
+@@ -833,17 +848,17 @@
+                 uint32_t stride = src->bytesPerRow;
+                 uint32_t bytes = src->width * 4;
+                 if (s != NULL && d != NULL && stride >= bytes) {
+                     /* src may have been GPU-written; dst may be read later. */
+                     sweet_fb_dcache_inval(s + src->offset, (uint64_t)stride * src->height);
+                     for (uint32_t y = 0; y < src->height; y++) {
+                         memcpy(d + y * stride, s + y * stride, bytes);
+                     }
+-                    sweet_fb_dcache_inval(d + dst->offset, (uint64_t)stride * dst->height);
++                    sweet_fb_dcache_clean(d + dst->offset, (uint64_t)stride * dst->height);
+                 }
+             }
+             OSSafeReleaseNULL(src);
+             OSSafeReleaseNULL(dst);
+         }
+         return kIOReturnSuccess;
+     }
+ };
