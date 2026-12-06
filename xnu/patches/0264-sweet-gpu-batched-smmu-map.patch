@@ -1,0 +1,203 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2571,19 +2571,51 @@
+ }
+ 
+ bool
+-sweet_gpu_vm_map(uint64_t iova, uint64_t pa, bool readonly)
++sweet_gpu_vm_map_range(uint64_t iova, uint64_t pa, uint64_t size, bool readonly)
+ {
+-	if (!gpu_live || !gpu_va_to_local(iova, 0x1000, NULL)) {
++	uint64_t pte_flags = GPU_PTE_PAGE | (readonly ? (1ull << 7) : 0ull);
++
++	if (!gpu_live || size == 0 || (iova & 0xfff) != 0 || (pa & 0xfff) != 0 ||
++	    (size & 0xfff) != 0 || !gpu_va_to_local(iova, size, NULL)) {
+ 		return false;
+ 	}
+-	volatile uint64_t *l3 = gpu_l3_for(iova);
+-	if (l3 == NULL) {
+-		return false;
++	for (uint64_t o = 0; o < size;) {
++		uint64_t va = iova + o;
++		volatile uint64_t *l3 = gpu_l3_for(va);
++		uint32_t idx;
++		uint32_t avail;
++		uint32_t chunk;
++		uint64_t pages;
++
++		if (l3 == NULL) {
++			return false;
++		}
++		idx = (uint32_t)((va >> 12) & 0x1ff);
++		avail = 512u - idx;
++		pages = (size - o) >> 12;
++		chunk = pages < avail ? (uint32_t)pages : avail;
++		for (uint32_t i = 0; i < chunk; i++) {
++			l3[idx + i] = ((pa + o + ((uint64_t)i << 12)) & ~0xfffull) | pte_flags;
++		}
++		o += (uint64_t)chunk << 12;
+ 	}
+-	l3[(iova >> 12) & 0x1ff] = (pa & ~0xfffull) | GPU_PTE_PAGE |
+-	    (readonly ? (1ull << 7) : 0ull);
+ 	__asm__ volatile("dsb sy" ::: "memory");
++	return true;
++}
++
++void
++sweet_gpu_vm_tlb_sync(void)
++{
+ 	gpu_tlb_invalidate();
++}
++
++bool
++sweet_gpu_vm_map(uint64_t iova, uint64_t pa, bool readonly)
++{
++	if (!sweet_gpu_vm_map_range(iova, pa, 0x1000, readonly)) {
++		return false;
++	}
++	sweet_gpu_vm_tlb_sync();
+ 	return true;
+ }
+ 
+@@ -2604,11 +2636,20 @@
+ 		printf("SWEET GPU: unmap %#llx+%llu\n", (unsigned long long)iova,
+ 		    (unsigned long long)size);
+ 	}
+-	for (uint64_t o = 0; o < size; o += 0x1000) {
+-		volatile uint64_t *l3 = gpu_l3_for(iova + o);
++	for (uint64_t o = 0; o < size;) {
++		uint64_t va = iova + o;
++		volatile uint64_t *l3 = gpu_l3_for(va);
++		uint32_t idx = (uint32_t)((va >> 12) & 0x1ff);
++		uint32_t avail = 512u - idx;
++		uint64_t pages = (size - o) >> 12;
++		uint32_t chunk = pages < avail ? (uint32_t)pages : avail;
++
+ 		if (l3 != NULL) {
+-			l3[((iova + o) >> 12) & 0x1ff] = 0;
++			for (uint32_t i = 0; i < chunk; i++) {
++				l3[idx + i] = 0;
++			}
+ 		}
++		o += (uint64_t)chunk << 12;
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	gpu_tlb_invalidate();
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -46,6 +46,8 @@
+ bool sweet_gpu_iova_reserve(uint64_t iova, uint64_t size);
+ void sweet_gpu_iova_free(uint64_t iova, uint64_t size);
+ bool sweet_gpu_vm_map(uint64_t iova, uint64_t pa, bool readonly);
++bool sweet_gpu_vm_map_range(uint64_t iova, uint64_t pa, uint64_t size, bool readonly);
++void sweet_gpu_vm_tlb_sync(void);
+ uint64_t sweet_gpu_pte_read(uint64_t iova);
+ void sweet_gpu_flush_kva(void *kva, uint64_t size);
+ void sweet_gpu_invalidate_kva(void *kva, uint64_t size);
+@@ -396,28 +398,52 @@
+ 	 * consistency check that also stepped by PAGE_SIZE could not see. That is why a command buffer could
+ 	 * be fetched while a buffer at offset 0x1600 inside the same 4 MiB BO was an SMMU translation fault.
+ 	 * Step by the GPU page, and accept any 4 KB aligned physical address.
++	 *
++	 * Map contiguous physical segments in one call and do a single TLB sync at
++	 * the end (dipper-style batched SMMU mapping). This avoids thousands of
++	 * per-page TLB invalidations on large IOSurface/GEM mappings.
+ 	 */
+-	for (; mapped < size && ok; mapped += 0x1000) {
+-		uint64_t pa;
++	for (; mapped < size && ok;) {
++		uint64_t pa = 0;
++		uint64_t seg = size - mapped;
++
+ 		if (slot->pa != 0) {
+ 			/* GEM_NEW: the arena address is already known, no descriptor walk needed. */
+ 			pa = slot->pa + mapped;
+ 		} else {
+ 			IOByteCount length = 0;
+-			pa = (uint64_t)slot->md->getPhysicalSegment(mapped, &length, kIOMemoryMapperNone);
++			pa = (uint64_t)slot->md->getPhysicalSegment((IOByteCount)(slot->offset + mapped), &length, kIOMemoryMapperNone);
++			if ((uint64_t)length < seg) {
++				seg = (uint64_t)length;
++			}
+ 		}
+-		ok = pa != 0 && (pa & 0xfff) == 0 && sweet_gpu_vm_map(iova + mapped, pa, ro);
++		seg &= ~0xfffull;
++		if (pa == 0 || (pa & 0xfff) != 0 || seg == 0) {
++			ok = false;
++			IOLog("SWEET GPU: mapGem segment %llu of %llu failed: iova %#llx pa %#llx len %llu\n",
++			    (unsigned long long)(mapped / 0x1000), (unsigned long long)(size / 0x1000),
++			    (unsigned long long)(iova + mapped), (unsigned long long)pa, (unsigned long long)seg);
++			break;
++		}
++		ok = sweet_gpu_vm_map_range(iova + mapped, pa, seg, ro);
+ 		if (!ok) {
+-			IOLog("SWEET GPU: mapGem page %llu of %llu failed: iova %#llx pa %#llx\n",
+-			    mapped / 0x1000, size / 0x1000, iova, pa);
++			IOLog("SWEET GPU: mapGem range %llu of %llu failed: iova %#llx pa %#llx len %llu\n",
++			    (unsigned long long)(mapped / 0x1000), (unsigned long long)(size / 0x1000),
++			    (unsigned long long)(iova + mapped), (unsigned long long)pa, (unsigned long long)seg);
++			break;
+ 		}
++		mapped += seg;
+ 	}
+ 	if (!ok) {
+-		sweet_gpu_vm_unmap(iova, mapped);
++		if (mapped != 0) {
++			sweet_gpu_vm_unmap(iova, mapped);
++		}
+ 		sweet_gpu_iova_free(iova, taken);
+-		IOLog("SWEET GPU: cannot map %llu bytes into the GPU address space (page %llu)\n", size, mapped / 0x1000);
++		IOLog("SWEET GPU: cannot map %llu bytes into the GPU address space (mapped %llu)\n",
++		    (unsigned long long)size, (unsigned long long)mapped);
+ 		return kIOReturnNoMemory;
+ 	}
++	sweet_gpu_vm_tlb_sync();
+ 	slot->iova = iova;
+ 	slot->vaLen = taken;
+ 	slot->flags = flags;
+@@ -524,16 +550,38 @@
+ 				bool ok = true;
+ 				uint64_t mapped = 0;
+ 				/* Same 4 KB GPU granule as mapGem(): PAGE_SIZE is 16 KB here. */
+-				for (; mapped < g->size && ok; mapped += 0x1000) {
+-					IOByteCount length = 0;
+-					addr64_t pa = g->md->getPhysicalSegment(mapped, &length, kIOMemoryMapperNone);
+-					ok = pa != 0 && sweet_gpu_vm_map(newIova + mapped, pa, (g->flags & SWEET_MSM_BO_GPU_READONLY) != 0);
++				for (; mapped < g->size && ok;) {
++					uint64_t pa = 0;
++					uint64_t seg = g->size - mapped;
++
++					if (g->pa != 0) {
++						pa = g->pa + mapped;
++					} else {
++						IOByteCount length = 0;
++						pa = (uint64_t)g->md->getPhysicalSegment((IOByteCount)(g->offset + mapped), &length, kIOMemoryMapperNone);
++						if ((uint64_t)length < seg) {
++							seg = (uint64_t)length;
++						}
++					}
++					seg &= ~0xfffull;
++					if (pa == 0 || (pa & 0xfff) != 0 || seg == 0) {
++						ok = false;
++						break;
++					}
++					ok = sweet_gpu_vm_map_range(newIova + mapped, pa, seg, (g->flags & SWEET_MSM_BO_GPU_READONLY) != 0);
++					if (!ok) {
++						break;
++					}
++					mapped += seg;
+ 				}
+ 				if (!ok) {
+-					sweet_gpu_vm_unmap(newIova, mapped);
++					if (mapped != 0) {
++						sweet_gpu_vm_unmap(newIova, mapped);
++					}
+ 					sweet_gpu_iova_free(newIova, g->size);
+ 					ret = kIOReturnNoMemory;
+ 				} else {
++					sweet_gpu_vm_tlb_sync();
+ 					sweet_gpu_vm_unmap(old, g->size);
+ 					sweet_gpu_iova_free(old, oldLen);
+ 					g->iova = newIova;
