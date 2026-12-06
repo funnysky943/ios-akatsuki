@@ -1,0 +1,97 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -248,7 +248,7 @@
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
+-	uint32_t hz = 20;
++	uint32_t hz = 60;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+@@ -464,7 +464,7 @@
+  * A swap only records the frame: copying 10 MB into the panel on every
+  * swap (backboardd presents at 60 Hz) took the whole CPU. The vsync timer
+  * shows the latest frame every fFlushTicks ticks (boot-arg sweetfb_hz,
+- * default 30 Hz).
++ * default 60 Hz).
+  */
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+@@ -511,13 +511,15 @@
+ 
+ 	/*
+ 	 * Async submit means the GPU may still be rendering the surfaces we're
+-	 * about to copy. Wait for the last submitted fence (bounded) so we don't
+-	 * present a half-drawn frame (missing/displaced rectangles, split frames).
++	 * about to copy. Wait briefly for the last fence so we don't copy a
++	 * half-rendered frame, but cap at 4ms to keep the vsync timer responsive.
+ 	 */
+ 	{
+ 		uint32_t last = sweet_gpu_fence_last();
+-		for (int i = 0; last != 0 && sweet_gpu_ready() && i < 50 && !sweet_gpu_fence_done(last); i++) {
+-			IOSleep(1);
++		if (last != 0 && sweet_gpu_ready()) {
++			for (int i = 0; i < 4 && !sweet_gpu_fence_done(last); i++) {
++				IOSleep(1);
++			}
+ 		}
+ 	}
+ 
+@@ -599,10 +601,11 @@
+ 			 * The GPU writes this surface through DMA/SMMU. For normal
+ 			 * IOBufferMemoryDescriptor surfaces the kernel alias is a cached
+ 			 * mapping, so stale CPU cache lines would show as missing,
+-			 * displaced, or wrongly coloured rectangles. Invalidate before
+-			 * the CPU reads the pixels.
++			 * displaced, or wrongly coloured rectangles. Invalidate only the
++			 * rows we copy.
+ 			 */
+-			sweet_fb_dcache_inval((void *)(src + s->offset), (uint64_t)s->bytesPerRow * s->height);
++			sweet_fb_dcache_inval((void *)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
++			    (uint64_t)s->bytesPerRow * (uint64_t)h);
+ 			/* First presents only: say whether the surface has any colour in
+ 			 * it at all. A black panel cannot tell "the GUI is black" from
+ 			 * "the GUI never arrived"; this can. */
+@@ -634,6 +637,13 @@
+ 				IOLog("SWEET FB: present %u: surface %u %ux%u fmt 0x%x nonblack %u/%u sum %#x first %#x\n",
+ 				    diag, id, s->width, s->height, s->pixelFormat, nonblack, sampled, sum, first);
+ 			}
++			/* Fast path: full-width BGRA copy with matching stride. */
++			if (!wide && sx == 0 && dx == 0 && w > 0 &&
++			    (uint32_t)w * 4 == s->bytesPerRow && s->bytesPerRow == fRowBytes) {
++				memcpy((void *)(fPixels + (uint64_t)dy * fRowBytes),
++				    (const void *)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
++				    (size_t)s->bytesPerRow * (size_t)h);
++			} else {
+ 			for (int32_t y = 0; y < h; y++) {
+ 				const uint8_t *row = (const uint8_t *)(src + s->offset +
+ 				    (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
+@@ -644,19 +654,15 @@
+ 					continue;
+ 				}
+ 				for (int32_t x = 0; x < w; x++) {
+-					uint32_t v;
+-					memcpy(&v, row + (uint64_t)x * 4, sizeof(v));
+-					uint32_t b = v & 0x3ff;
+-					uint32_t g = (v >> 10) & 0x3ff;
+-					uint32_t r = (v >> 20) & 0x3ff;
+-					out[x * 4 + 0] = (uint8_t)(b >> 2);
+-					out[x * 4 + 1] = (uint8_t)(g >> 2);
+-					out[x * 4 + 2] = (uint8_t)(r >> 2);
+-					out[x * 4 + 3] = 0xff;
++					uint32_t v = *(const uint32_t *)(row + (uint64_t)x * 4);
++					uint32_t b = (v & 0x3ff) >> 2;
++					uint32_t g = ((v >> 10) & 0x3ff) >> 2;
++					uint32_t r = ((v >> 20) & 0x3ff) >> 2;
++					((uint32_t *)out)[x] = b | (g << 8) | (r << 16) | 0xff000000u;
+ 				}
+ 			}
+- 			__asm__ volatile("dsb sy" ::: "memory");
+- 			(void)*(volatile uint32_t *)(fPixels + (uint64_t)dy * fRowBytes);
++			}
++			__asm__ volatile("dsb sy" ::: "memory");
+ 		}
+ 		s->release();
+ 	}
