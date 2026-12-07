@@ -1,0 +1,146 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -605,21 +605,24 @@ AppleCLCD::dpuFlipTo(uint32_t phys, SweetSurface *surface)
+ 	/* Program new source and flush. The old surface remains retained until
+ 	 * the next flip, so we don't need to wait for latch. */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fDpuPipe[0x14 / 4] = phys;
++	/* Keep stride in sync (probe ran before VIG0 reprogram saw 4320). */
++	fDpuPipe[0x24 / 4] = fRowBytes;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fDpuCtl[0x18 / 4] = 1; /* flush VIG0 */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fScanoutPhys = phys;
+ 	if (surface != NULL) {
+ 		surface->retain();
+ 	}
+ 	old = fScanoutSurface;
+ 	fScanoutSurface = surface;
+ 	OSSafeReleaseNULL(old);
+ 	{
+ 		static uint32_t flipCount = 0;
+-		if ((++flipCount % 300) == 0) {
++		flipCount++;
++		if (flipCount <= 3 || (flipCount % 300) == 0) {
+ 			IOLog("SWEET FB: DPU flip %u (phys=%#x)\n", flipCount, phys);
+ 		}
+ 	}
+ }
+@@ -672,59 +672,109 @@ AppleCLCD::present(const uint8_t *rec)
+ 	/*
+ 	 * Async submit means the GPU may still be rendering the surfaces we're
+ 	 * about to copy/scanout. Wait for the last fence to avoid artifacts.
++	 * If the GPU is still busy after the budget, skip this frame rather than
++	 * presenting a half-rendered buffer (tearing/missing rectangles).
+ 	 */
+ 	{
+ 		uint32_t last = sweet_gpu_fence_last();
++		static unsigned int fence_skip_consec = 0;
+ 		if (last != 0 && sweet_gpu_ready()) {
+-			for (int i = 0; i < 16 && !sweet_gpu_fence_done(last); i++) {
++			int i;
++			for (i = 0; i < 20 && !sweet_gpu_fence_done(last); i++) {
+ 				IOSleep(1);
+ 			}
++			if (!sweet_gpu_fence_done(last)) {
++				static unsigned int skiplog = 0;
++				fence_skip_consec++;
++				if ((++skiplog % 120) == 1)
++					IOLog("SWEET FB: skip frame, gpu fence %u not done (%u)\n", last, fence_skip_consec);
++				if (fence_skip_consec < 180)
++					return;
++				fence_skip_consec = 0; /* stuck: force present to avoid permanent freeze */
++			} else {
++				fence_skip_consec = 0;
++			}
++		} else {
++			fence_skip_consec = 0;
+ 		}
+ 	}
+ 
+ 	/*
+ 	 * Zero-copy scanout (sweetfb_flip=2): if one full-screen BGRA surface
+ 	 * exactly matches the panel, flip the DPU source address to it instead of
+ 	 * copying 10 MB per frame. Fall back to the CPU copy path otherwise.
+ 	 */
+ 	if (fDpuFlipOn) {
+ 		int single = -1;
+-		uint32_t nLayers = 0;
++		uint32_t nReal = 0;
+ 		for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 			uint32_t lid = get32(rec, 0x54 + 4 * layer);
+-			if ((mask & (1u << layer)) && lid != 0) {
+-				single = (int)layer;
+-				nLayers++;
+-			}
++			if (!(mask & (1u << layer)) || lid == 0)
++				continue;
++			/* Ignore boot/default FB surface: not a GPU-rendered content layer. */
++			if (fSurface != NULL && lid == fSurface->id)
++				continue;
++			single = (int)layer;
++			nReal++;
+ 		}
+-		if (nLayers == 1 && single >= 0) {
++		if (nReal == 1 && single >= 0) {
+ 			uint32_t lid = get32(rec, 0x54 + 4 * (uint32_t)single);
+ 			const uint8_t *sa = rec + 0x64 + 16 * (uint32_t)single;
+ 			const uint8_t *sb = rec + 0xc4 + 16 * (uint32_t)single;
+ 			int32_t ssx = (int32_t)get32(sa, 0), ssy = (int32_t)get32(sa, 4);
+ 			int32_t sdx = (int32_t)get32(sb, 0), sdy = (int32_t)get32(sb, 4);
+ 			int32_t sw = (int32_t)get32(sb, 8), sh = (int32_t)get32(sb, 12);
+ 			SweetSurface *ss = sweet_surface_copy(lid);
++			static unsigned int flip_diag = 0;
+ 			if (ss != NULL && ss != fSurface && ss->pixelFormat == SWEET_FB_FORMAT_BGRA &&
+ 			    (ss->bytesPerElement == 4 || ss->bytesPerElement == 0) &&
+ 			    ss->elementWidth == 1 && ss->elementHeight == 1 &&
+ 			    ss->memory != NULL && ss->width == fWidth && ss->height == fHeight &&
+ 			    ss->bytesPerRow == fRowBytes) {
+ 				if (sw <= 0 || sh <= 0) { sw = (int32_t)ss->width; sh = (int32_t)ss->height; }
+ 				if (ssx == 0 && ssy == 0 && sdx == fOffX && sdy == fOffY &&
+ 				    sw == (int32_t)fWidth && sh == (int32_t)fHeight) {
+ 					IOByteCount len = 0;
+ 					addr64_t phys = ss->memory->getPhysicalSegment((IOByteCount)ss->offset, &len, kIOMemoryMapperNone);
+ 					uint64_t need = (uint64_t)fRowBytes * (uint64_t)fHeight;
+ 					if (phys != 0 && phys <= 0xffffffffull && (phys & 0xfffull) == 0 && (uint64_t)len >= need) {
++						if (flip_diag < 4) {
++							flip_diag++;
++							IOLog("SWEET FB: DPU zero-copy active: sid=%u phys=%#llx len=%llu\n",
++							    ss->id, (unsigned long long)phys, (unsigned long long)len);
++						}
+ 						/* GPU wrote to RAM via SMMU; DPU reads RAM. No CPU cache copy needed. */
+ 						dpuFlipTo((uint32_t)phys, ss);
+ 						OSSafeReleaseNULL(ss);
+ 						return;
+ 					}
++					if (flip_diag < 8) {
++						flip_diag++;
++						IOLog("SWEET FB: DPU flip reject phys: sid=%u phys=%#llx len=%llu need=%llu off=%u\n",
++						    ss->id, (unsigned long long)phys, (unsigned long long)len,
++						    (unsigned long long)need, ss->offset);
++					}
++				} else if (flip_diag < 8) {
++					flip_diag++;
++					IOLog("SWEET FB: DPU flip reject rect: sid=%u src=%d,%d dst=%d,%d %dx%d off=%d,%d panel=%ux%u\n",
++					    ss->id, ssx, ssy, sdx, sdy, sw, sh, fOffX, fOffY, fWidth, fHeight);
+ 				}
++			} else if (ss != NULL && flip_diag < 8) {
++				flip_diag++;
++				IOLog("SWEET FB: DPU flip reject surf: sid=%u fmt=%#x bpe=%u ew=%u eh=%u %ux%u bpr=%u mem=%d\n",
++				    ss->id, ss->pixelFormat, ss->bytesPerElement, ss->elementWidth, ss->elementHeight,
++				    ss->width, ss->height, ss->bytesPerRow, ss->memory != NULL);
++			} else if (ss == NULL && flip_diag < 8) {
++				flip_diag++;
++				IOLog("SWEET FB: DPU flip reject: sid=%u not found\n", lid);
+ 			}
+ 			OSSafeReleaseNULL(ss);
++		} else {
++			static unsigned int layer_diag = 0;
++			if (nReal != 1 && layer_diag < 4) {
++				layer_diag++;
++				IOLog("SWEET FB: DPU flip reject layers: nReal=%u mask=%#x\n", nReal, mask);
++			}
+ 		}
+ 		/* Not a zero-copy frame: fall through to CPU copy into boot buffer. */
+ 	}
