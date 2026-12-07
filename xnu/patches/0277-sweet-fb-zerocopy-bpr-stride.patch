@@ -1,0 +1,104 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -136,7 +136,7 @@
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
+ 	bool dpuFlipSetup(void);
+-	void dpuFlipTo(uint32_t phys, SweetSurface *surface);
++	void dpuFlipTo(uint32_t phys, SweetSurface *surface, uint32_t stride);
+ };
+ 
+ /*
+@@ -587,13 +587,15 @@
+ }
+ 
+ void
+-AppleCLCD::dpuFlipTo(uint32_t phys, SweetSurface *surface)
++AppleCLCD::dpuFlipTo(uint32_t phys, SweetSurface *surface, uint32_t stride)
+ {
+ 	SweetSurface *old = NULL;
+ 
+ 	if (!fDpuFlipOn || fDpuPipe == NULL || fDpuCtl == NULL || phys == 0) {
+ 		return;
+ 	}
++	if (stride == 0)
++		stride = fRowBytes;
+ 	if (phys == fScanoutPhys) {
+ 		if (surface != fScanoutSurface) {
+ 			if (surface != NULL) {
+@@ -603,6 +605,8 @@
+ 			fScanoutSurface = surface;
+ 			OSSafeReleaseNULL(old);
+ 		}
++		/* Keep stride in sync even when reusing same phys. */
++		fDpuPipe[0x24 / 4] = stride;
+ 		return;
+ 	}
+ 	/* If previous flush is still pending, wait briefly (don't stall workloop). */
+@@ -613,8 +617,8 @@
+ 	 * the next flip, so we don't need to wait for latch. */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fDpuPipe[0x14 / 4] = phys;
+-	/* Keep stride in sync (probe ran before VIG0 reprogram saw 4320). */
+-	fDpuPipe[0x24 / 4] = fRowBytes;
++	/* Keep stride in sync with the scanned surface (can differ from boot bpr). */
++	fDpuPipe[0x24 / 4] = stride;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fDpuCtl[0x18 / 4] = 1; /* flush VIG0 */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -629,7 +633,7 @@
+ 		static uint32_t flipCount = 0;
+ 		flipCount++;
+ 		if (flipCount <= 3 || (flipCount % 300) == 0) {
+-			IOLog("SWEET FB: DPU flip %u (phys=%#x)\n", flipCount, phys);
++			IOLog("SWEET FB: DPU flip %u (phys=%#x stride=%u)\n", flipCount, phys, stride);
+ 		}
+ 	}
+ }
+@@ -744,29 +748,29 @@
+ 			    (ss->bytesPerElement == 4 || ss->bytesPerElement == 0) &&
+ 			    ss->elementWidth == 1 && ss->elementHeight == 1 &&
+ 			    ss->memory != NULL && ss->width == fWidth && ss->height == fHeight &&
+-			    ss->bytesPerRow == fRowBytes) {
++			    ss->bytesPerRow >= fWidth * 4 && (ss->bytesPerRow % 64) == 0) {
+ 				if (sw <= 0 || sh <= 0) { sw = (int32_t)ss->width; sh = (int32_t)ss->height; }
+ 				if (ssx == 0 && ssy == 0 && sdx == fOffX && sdy == fOffY &&
+ 				    sw == (int32_t)fWidth && sh == (int32_t)fHeight) {
+ 					IOByteCount len = 0;
+ 					addr64_t phys = ss->memory->getPhysicalSegment((IOByteCount)ss->offset, &len, kIOMemoryMapperNone);
+-					uint64_t need = (uint64_t)fRowBytes * (uint64_t)fHeight;
++					uint64_t need = (uint64_t)ss->bytesPerRow * (uint64_t)fHeight;
+ 					if (phys != 0 && phys <= 0xffffffffull && (phys & 0xfffull) == 0 && (uint64_t)len >= need) {
+ 						if (flip_diag < 4) {
+ 							flip_diag++;
+-							IOLog("SWEET FB: DPU zero-copy active: sid=%u phys=%#llx len=%llu\n",
+-							    ss->id, (unsigned long long)phys, (unsigned long long)len);
++							IOLog("SWEET FB: DPU zero-copy active: sid=%u phys=%#llx len=%llu bpr=%u\n",
++							    ss->id, (unsigned long long)phys, (unsigned long long)len, ss->bytesPerRow);
+ 						}
+ 						/* GPU wrote to RAM via SMMU; DPU reads RAM. No CPU cache copy needed. */
+-						dpuFlipTo((uint32_t)phys, ss);
++						dpuFlipTo((uint32_t)phys, ss, ss->bytesPerRow);
+ 						OSSafeReleaseNULL(ss);
+ 						return;
+ 					}
+ 					if (flip_diag < 8) {
+ 						flip_diag++;
+-						IOLog("SWEET FB: DPU flip reject phys: sid=%u phys=%#llx len=%llu need=%llu off=%u\n",
++						IOLog("SWEET FB: DPU flip reject phys: sid=%u phys=%#llx len=%llu need=%llu off=%u bpr=%u\n",
+ 						    ss->id, (unsigned long long)phys, (unsigned long long)len,
+-						    (unsigned long long)need, ss->offset);
++						    (unsigned long long)need, ss->offset, ss->bytesPerRow);
+ 					}
+ 				} else if (flip_diag < 8) {
+ 					flip_diag++;
+@@ -946,7 +950,7 @@
+ 		    (uint64_t)(dirty_y1 - dirty_y0) * (uint64_t)fRowBytes);
+ 	}
+ 	if (fDpuFlipOn && fScanoutPhys != (uint32_t)fPhys) {
+-		dpuFlipTo((uint32_t)fPhys, NULL);
++		dpuFlipTo((uint32_t)fPhys, NULL, fRowBytes);
+ 	}
+ }
+ 
