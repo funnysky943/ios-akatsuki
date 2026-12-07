@@ -1,0 +1,30 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -3599,13 +3599,23 @@ gpu_gx_rail_on(vm_offset_t gmu)
+ 		gi++;
+ 	}
+ 	while (mi < nmx && mx[mi] < boot_vlvl) {
+ 		mi++;
+ 	}
+-	if (gi >= ngfx || mi >= nmx) {
+-		printf("SWEET GPU: no ARC level covers VLVL %u (gfx %u/%u, mx %u/%u)\n",
+-		    boot_vlvl, gi, ngfx, mi, nmx);
++	/* Rails can max below target VLVL (e.g. MX caps at 384 while GX targets 416).
++	 * Clamp to the highest available level instead of refusing to power on. */
++	if (gi >= ngfx && ngfx > 0) {
++		gi = ngfx - 1;
++		printf("SWEET GPU: gfx ARC clamped to max level %u (VLVL %u)\n", gi, gfx[gi]);
++	}
++	if (mi >= nmx && nmx > 0) {
++		mi = nmx - 1;
++		printf("SWEET GPU: mx ARC clamped to max level %u (VLVL %u)\n", mi, mx[mi]);
++	}
++	if (ngfx == 0 || nmx == 0) {
++		printf("SWEET GPU: no ARC levels for VLVL %u (gfx %u, mx %u)\n",
++		    boot_vlvl, ngfx, nmx);
+ 		return false;
+ 	}
+ 	printf("SWEET GPU: GX rail at %u MHz (VLVL %u): gfx ARC %u, mx ARC %u\n", want_mhz, boot_vlvl, gi, mi);
+ 	(void)levels;
+ 
