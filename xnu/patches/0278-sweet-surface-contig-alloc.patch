@@ -1,9 +1,8 @@
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -793,20 +793,36 @@
- 	ret = sweet_surface_layout(s, props);
- 	if (ret == kIOReturnSuccess) {
+@@ -732,19 +732,35 @@
+ 	if (ret == kIOReturnSuccess && s->memory == NULL) {
  		IOBufferMemoryDescriptor *mem = NULL;
 +		bool try_contig = (s->width == 1440 && s->height == 2880 &&
 +		    (s->bytesPerElement == 4 || s->bytesPerElement == 0) &&
