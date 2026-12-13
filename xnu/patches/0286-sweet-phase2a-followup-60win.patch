@@ -1,0 +1,14 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-13 23:51:20.114046356 +0000
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-13 23:47:25.138725179 +0000
+@@ -1162,8 +1162,8 @@
+ 	if (fDpuFlipOn && fScanoutPhys != (uint32_t)fPhys) {
+ 		dpuFlipTo((uint32_t)fPhys, NULL, fRowBytes);
+ 	}
+-	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4 && p2a2_win_presents >= 300) {
+-		IOLog("SWEET FB p2a2 E4/E5 300win: presents=%u nReal(0/1/2+)=%u/%u/%u mask(1/other)=%u/%u rej(layers/surf/rect/phys/nofind)=%u/%u/%u/%u/%u",
++	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4 && p2a2_win_presents >= 60) {
++		IOLog("SWEET FB p2a2 E4/E5 60win: presents=%u nReal(0/1/2+)=%u/%u/%u mask(1/other)=%u/%u rej(layers/surf/rect/phys/nofind)=%u/%u/%u/%u/%u",
+ 		    p2a2_win_presents, p2a2_win_nreal0, p2a2_win_nreal1, p2a2_win_nreal2p,
+ 		    p2a2_win_mask1, p2a2_win_maskother,
+ 		    p2a2_win_rej_layers, p2a2_win_rej_surf, p2a2_win_rej_rect, p2a2_win_rej_phys, p2a2_win_rej_nofind);
