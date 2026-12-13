@@ -1,0 +1,43 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -733,8 +733,25 @@
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			bool try_contig = (s->width == 1440 && s->height == 2880 &&
++			    (s->bytesPerElement == 4 || s->bytesPerElement == 0) &&
++			    s->bytesPerRow >= 5760 && (s->bytesPerRow % 64) == 0);
++			IOLog("SWEET SURF: contig-cand id=%u %ux%u bpe=%u bpr=%u off=%u sz=%u try=%d\n",
++			    s->id, s->width, s->height, s->bytesPerElement, s->bytesPerRow, s->offset, s->allocSize, try_contig ? 1 : 0);
++			if (try_contig) {
++				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++				    s->allocSize, page_size);
++				if (mem != NULL) {
++					IOLog("SWEET SURF: contig alloc ok id=%u\n", s->id);
++				} else {
++					IOLog("SWEET SURF: contig alloc failed id=%u, fallback\n", s->id);
++				}
++			}
++			if (mem == NULL) {
++				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			}
+ 		}
+ 		if (mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+@@ -743,6 +760,11 @@
+ 			bzero(mem->getBytesNoCopy(), s->allocSize);
+ 			s->memory = mem;
+ 			s->mapCache = kIOMapDefaultCache;
++			IOByteCount segLen = 0;
++			addr64_t segPhys = mem->getPhysicalSegment((IOByteCount)s->offset, &segLen, kIOMemoryMapperNone);
++			IOLog("SWEET SURF: seg id=%u phys=%#llx len=%llu off=%u need=%llu\n",
++			    s->id, (unsigned long long)segPhys, (unsigned long long)segLen, s->offset,
++			    (unsigned long long)((uint64_t)s->bytesPerRow * (uint64_t)s->height));
+ 			if (!sweet_surface_publish(s)) {
+ 				ret = kIOReturnNoResources;
+ 			}
