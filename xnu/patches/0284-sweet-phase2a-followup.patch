@@ -1,0 +1,340 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp	2026-12-13 20:30:02.325742875 +0000
++++ b/iokit/Kernel/arm/SweetSurface.cpp	2026-12-13 20:31:06.504431615 +0000
+@@ -79,6 +79,8 @@
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+ static int sweet_surf_phase2a = -1;
++static int sweet_surf_p2a2 = -1;
++static int sweet_surf_p2a2_e2 = -1;
+ static void sweet_surf_phase2a_check(void)
+ {
+ 	if (sweet_surf_phase2a < 0) {
+@@ -88,6 +90,14 @@
+ 			IOLog("SWEET SURF: phase2a instrumentation enabled\n");
+ 		}
+ 	}
++	if (sweet_surf_p2a2 < 0) {
++		sweet_surf_p2a2 = 0;
++		PE_parse_boot_argn("sweetfb_p2a2", &sweet_surf_p2a2, sizeof(sweet_surf_p2a2));
++		if (sweet_surf_p2a2) {
++			PE_parse_boot_argn("sweetfb_p2a2_e2", &sweet_surf_p2a2_e2, sizeof(sweet_surf_p2a2_e2));
++			IOLog("SWEET SURF p2a2: enabled (e2=%d)\n", sweet_surf_p2a2_e2);
++		}
++	}
+ }
+ 
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+@@ -781,13 +791,45 @@
+ 			IOLog("SWEET SURF: contig-cand id=%u %ux%u bpe=%u bpr=%u off=%u sz=%u try=%d\n",
+ 			    s->id, s->width, s->height, s->bytesPerElement, s->bytesPerRow, s->offset, s->allocSize, try_contig ? 1 : 0);
+ 			if (try_contig) {
+-				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+-				    s->allocSize, page_size);
++				uint32_t contig_flags = kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous;
++				if (sweet_surf_p2a2 && sweet_surf_p2a2_e2) {
++					IOLog("SWEET SURF p2a2 E2: contig attempt id=%u size=%u page=%u flags=0x%x (IODirInOut|KernelUserShared|PhysContig); FB pool uses same style (poolBytes varies)\n",
++					    s->id, s->allocSize, (unsigned)page_size, contig_flags);
++				}
++				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, contig_flags, s->allocSize, page_size);
+ 				if (mem != NULL) {
+ 					IOLog("SWEET SURF: contig alloc ok id=%u\n", s->id);
+ 				} else {
+-					IOLog("SWEET SURF: contig alloc failed id=%u, fallback\n", s->id);
++					IOLog("SWEET SURF: contig alloc failed id=%u (returned NULL), fallback\n", s->id);
++					if (sweet_surf_p2a2 && sweet_surf_p2a2_e2) {
++						IOLog("SWEET SURF p2a2 E2: failed params id=%u allocSize=%u page=%u flags=0x%x\n", s->id, s->allocSize, (unsigned)page_size, contig_flags);
++						/* DIAG retry 1: try old pool size 16588800 with same flags */
++						{
++							mach_vm_size_t diag1 = 16588800u;
++							IOLog("SWEET SURF p2a2 E2 DIAG1: try size=%llu flags=0x%x (same contig flags)\n", (unsigned long long)diag1, contig_flags);
++							IOBufferMemoryDescriptor *d1 = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, contig_flags, diag1, page_size);
++							if (d1 != NULL) {
++								IOByteCount dl1 = 0; addr64_t dp1 = d1->getPhysicalSegment(0, &dl1, kIOMemoryMapperNone);
++								IOLog("SWEET SURF p2a2 E2 DIAG1 ok: phys=%#llx segLen=%llu (released)\n", (unsigned long long)dp1, (unsigned long long)dl1);
++								d1->release();
++							} else {
++								IOLog("SWEET SURF p2a2 E2 DIAG1 failed: NULL\n");
++							}
++						}
++						/* DIAG retry 2: try canonical allocSize without PhysContig (no-4GB-mask-like constraint in this API form) */
++						{
++							uint32_t nocontig_flags = kIODirectionInOut | kIOMemoryKernelUserShared;
++							IOLog("SWEET SURF p2a2 E2 DIAG2: try size=%u flags=0x%x (no PhysContig)\n", s->allocSize, nocontig_flags);
++							IOBufferMemoryDescriptor *d2 = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, nocontig_flags, s->allocSize, page_size);
++							if (d2 != NULL) {
++								IOByteCount dl2 = 0; addr64_t dp2 = d2->getPhysicalSegment(0, &dl2, kIOMemoryMapperNone);
++								IOLog("SWEET SURF p2a2 E2 DIAG2 ok: phys=%#llx segLen=%llu need=%llu (released; note seg may be fragmented)\n", (unsigned long long)dp2, (unsigned long long)dl2, (unsigned long long)((uint64_t)s->bytesPerRow * (uint64_t)s->height));
++								d2->release();
++							} else {
++								IOLog("SWEET SURF p2a2 E2 DIAG2 failed: NULL\n");
++							}
++						}
++					}
+ 				}
+ 			}
+ 			if (mem == NULL) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-13 20:30:02.326713072 +0000
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-13 20:42:09.850021532 +0000
+@@ -503,9 +503,22 @@
+ 
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
++static IOBufferMemoryDescriptor *sweet_p2a2_extra_mems[4];
++static uint32_t sweet_p2a2_extra_count = 0;
+ 
+ static int sweet_fb_phase2a = -1;
+ static uint64_t sweet_fb_phase2a_frames;
++static int sweet_fb_p2a2 = -1;
++static int sweet_fb_p2a2_e1 = 0, sweet_fb_p2a2_e2 = 0, sweet_fb_p2a2_e3 = 0, sweet_fb_p2a2_e4 = 0, sweet_fb_p2a2_e5 = 0, sweet_fb_p2a2_e6 = 0;
++/* p2a2 E4/E5 aggregates (1Hz window) */
++static uint64_t p2a2_win_start_ticks = 0;
++static uint32_t p2a2_win_presents = 0;
++static uint32_t p2a2_win_nreal0 = 0, p2a2_win_nreal1 = 0, p2a2_win_nreal2p = 0;
++static uint32_t p2a2_win_mask1 = 0, p2a2_win_maskother = 0;
++static uint32_t p2a2_win_rej_layers = 0, p2a2_win_rej_surf = 0, p2a2_win_rej_rect = 0, p2a2_win_rej_phys = 0, p2a2_win_rej_nofind = 0;
++static uint64_t p2a2_t_memcpy_sum = 0, p2a2_t_memcpy_min = (uint64_t)-1, p2a2_t_memcpy_max = 0, p2a2_t_memcpy_cnt = 0;
++static uint64_t p2a2_t_flip_sum = 0, p2a2_t_flip_min = (uint64_t)-1, p2a2_t_flip_max = 0, p2a2_t_flip_cnt = 0;
++static uint64_t p2a2_t_fence_sum = 0, p2a2_t_fence_min = (uint64_t)-1, p2a2_t_fence_max = 0, p2a2_t_fence_cnt = 0;
+ static void sweet_fb_phase2a_check(void)
+ {
+ 	if (sweet_fb_phase2a < 0) {
+@@ -515,6 +528,19 @@
+ 			IOLog("SWEET FB: phase2a instrumentation enabled\n");
+ 		}
+ 	}
++	if (sweet_fb_p2a2 < 0) {
++		sweet_fb_p2a2 = 0;
++		PE_parse_boot_argn("sweetfb_p2a2", &sweet_fb_p2a2, sizeof(sweet_fb_p2a2));
++		if (sweet_fb_p2a2) {
++			PE_parse_boot_argn("sweetfb_p2a2_e1", &sweet_fb_p2a2_e1, sizeof(sweet_fb_p2a2_e1));
++			PE_parse_boot_argn("sweetfb_p2a2_e2", &sweet_fb_p2a2_e2, sizeof(sweet_fb_p2a2_e2));
++			PE_parse_boot_argn("sweetfb_p2a2_e3", &sweet_fb_p2a2_e3, sizeof(sweet_fb_p2a2_e3));
++			PE_parse_boot_argn("sweetfb_p2a2_e4", &sweet_fb_p2a2_e4, sizeof(sweet_fb_p2a2_e4));
++			PE_parse_boot_argn("sweetfb_p2a2_e5", &sweet_fb_p2a2_e5, sizeof(sweet_fb_p2a2_e5));
++			PE_parse_boot_argn("sweetfb_p2a2_e6", &sweet_fb_p2a2_e6, sizeof(sweet_fb_p2a2_e6));
++			IOLog("SWEET FB p2a2: enabled e1=%d e2=%d e3=%d e4=%d e5=%d e6=%d\n", sweet_fb_p2a2_e1, sweet_fb_p2a2_e2, sweet_fb_p2a2_e3, sweet_fb_p2a2_e4, sweet_fb_p2a2_e5, sweet_fb_p2a2_e6);
++		}
++	}
+ }
+ 
+ /*
+@@ -634,6 +660,32 @@
+ 			fPoolCount++;
+ 			IOLog("SWEET FB: scanout pool[%d] phys=%#x size=%u\n", fPoolCount-1, (uint32_t)phys, poolBytes);
+ 		}
++		/* E3 soak: allocate extra canonical-sized slots (never bind) */
++		if (sweet_fb_p2a2 && sweet_fb_p2a2_e3) {
++			const mach_vm_size_t e3size = (mach_vm_size_t)16957440u;
++			IOLog("SWEET FB p2a2 E3: attempting 4x extra slots size=%llu (canonical) with PhysContig\n", (unsigned long long)e3size);
++			sweet_p2a2_extra_count = 0;
++			for (int ei = 0; ei < 4; ei++) {
++				IOBufferMemoryDescriptor *emem = IOBufferMemoryDescriptor::inTaskWithOptions(
++				    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++				    e3size, page_size);
++				if (emem == NULL) {
++					IOLog("SWEET FB p2a2 E3: extra[%d] alloc failed (NULL)\n", ei);
++					continue;
++				}
++				IOByteCount elen = 0;
++				addr64_t ephys = emem->getPhysicalSegment(0, &elen, kIOMemoryMapperNone);
++				if (ephys == 0 || ephys > 0xffffffffull || (ephys & 0xfff) != 0 || (uint64_t)elen < e3size) {
++					IOLog("SWEET FB p2a2 E3: extra[%d] not suitable phys=%#llx len=%llu\n", ei, (unsigned long long)ephys, (unsigned long long)elen);
++					emem->release();
++					continue;
++				}
++				sweet_p2a2_extra_mems[ei] = emem;
++				sweet_p2a2_extra_count++;
++				IOLog("SWEET FB p2a2 E3: extra[%d] phys=%#llx len=%llu (held, not bound)\n", ei, (unsigned long long)ephys, (unsigned long long)elen);
++			}
++			IOLog("SWEET FB p2a2 E3: allocated %u/4 extra canonical slots\n", sweet_p2a2_extra_count);
++		}
+ 	}
+ 	IOLog("SWEET FB: DPU flip %s (mode=%u orig=%#x current=%#x)\n",
+ 	    fDpuFlipOn ? "enabled" : "probe-only", flip, fDpuOrigPhys, srcAddr);
+@@ -718,6 +770,10 @@
+ 	if (sweet_fb_phase2a && (++sweet_fb_phase2a_frames % 300 == 0)) {
+ 		IOLog("SWEET FB p2a: present sample #%llu mask=%#x\n", (unsigned long long)sweet_fb_phase2a_frames, mask);
+ 	}
++	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
++		p2a2_win_presents++;
++	}
++
+ 
+ 	static int console_only = -1;
+ 	/*
+@@ -752,6 +808,8 @@
+ 	 * presenting a half-rendered buffer (tearing/missing rectangles).
+ 	 */
+ 	{
++		uint64_t t_fence0 = 0;
++		if (sweet_fb_p2a2 && sweet_fb_p2a2_e5) t_fence0 = mach_absolute_time();
+ 		uint32_t last = sweet_gpu_fence_last();
+ 		static unsigned int fence_skip_consec = 0;
+ 		if (last != 0 && sweet_gpu_ready()) {
+@@ -764,8 +822,9 @@
+ 				fence_skip_consec++;
+ 				if ((++skiplog % 120) == 1)
+ 					IOLog("SWEET FB: skip frame, gpu fence %u not done (%u)\n", last, fence_skip_consec);
+-				if (fence_skip_consec < 180)
+-					return;
++				if (fence_skip_consec < 180) { /* don't record timing on early return */
++					goto fence_timing_end;
++				}
+ 				fence_skip_consec = 0; /* stuck: force present to avoid permanent freeze */
+ 			} else {
+ 				fence_skip_consec = 0;
+@@ -773,6 +832,18 @@
+ 		} else {
+ 			fence_skip_consec = 0;
+ 		}
++fence_timing_end:
++		if (sweet_fb_p2a2 && sweet_fb_p2a2_e6) {
++			static int e6_once = 0;
++			if (!e6_once) { e6_once = 1; IOLog("SWEET FB p2a2 E6: using existing GPU fence wait before present/copy path\n"); }
++		}
++		if (sweet_fb_p2a2 && sweet_fb_p2a2_e5 && t_fence0 != 0) {
++			uint64_t dtf = mach_absolute_time() - t_fence0;
++			p2a2_t_fence_sum += dtf;
++			if (dtf < p2a2_t_fence_min) p2a2_t_fence_min = dtf;
++			if (dtf > p2a2_t_fence_max) p2a2_t_fence_max = dtf;
++			p2a2_t_fence_cnt++;
++		}
+ 	}
+ 
+ 	/*
+@@ -793,6 +864,12 @@
+ 			single = (int)layer;
+ 			nReal++;
+ 		}
++		if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
++			if (nReal == 0) p2a2_win_nreal0++;
++			else if (nReal == 1) p2a2_win_nreal1++;
++			else p2a2_win_nreal2p++;
++			if (mask == 0x1) p2a2_win_mask1++; else p2a2_win_maskother++;
++		}
+ 		if (nReal == 1 && single >= 0) {
+ 			uint32_t lid = get32(rec, 0x54 + 4 * (uint32_t)single);
+ 			const uint8_t *sa = rec + 0x64 + 16 * (uint32_t)single;
+@@ -847,20 +924,45 @@
+ 						uint32_t rowCopy = fWidth * 4;
+ 						uint32_t dstStride = fRowBytes;
+ 						uint32_t srcStride = ss->bytesPerRow;
+-						for (uint32_t ry = 0; ry < fHeight; ry++) {
+-							memcpy(fPool[pi].virt + (uint64_t)ry * dstStride,
+-							    srcStart + (uint64_t)ry * srcStride, rowCopy);
++						if (sweet_fb_p2a2 && sweet_fb_p2a2_e1) {
++							static unsigned int e1log = 0;
++							if ((++e1log % 60) == 1) IOLog("SWEET FB p2a2 E1: NOCOPY skip memcpy sid=%u -> flipping stale pool[%u]\n", ss->id, pi);
++							/* skip memcpy */
++						} else {
++							uint64_t tmc0 = 0;
++							if (sweet_fb_p2a2 && sweet_fb_p2a2_e5) tmc0 = mach_absolute_time();
++							for (uint32_t ry = 0; ry < fHeight; ry++) {
++								memcpy(fPool[pi].virt + (uint64_t)ry * dstStride,
++								    srcStart + (uint64_t)ry * srcStride, rowCopy);
++							}
++							if (sweet_fb_p2a2 && sweet_fb_p2a2_e5) {
++								uint64_t dtm = mach_absolute_time() - tmc0;
++								p2a2_t_memcpy_sum += dtm;
++								if (dtm < p2a2_t_memcpy_min) p2a2_t_memcpy_min = dtm;
++								if (dtm > p2a2_t_memcpy_max) p2a2_t_memcpy_max = dtm;
++								p2a2_t_memcpy_cnt++;
++							}
+ 						}
+ 						__asm__ volatile("dsb sy" ::: "memory");
+ 						if (flip_diag < 8) {
+ 							flip_diag++;
+-							IOLog("SWEET FB: DPU zero-copy via pool[%u]: sid=%u poolPhys=%#x srcPhys=%#llx len=%llu bpr=%u\n",
+-							    pi, ss->id, fPool[pi].phys, (unsigned long long)phys, (unsigned long long)len, ss->bytesPerRow);
++							IOLog("SWEET FB: DPU zero-copy via pool[%u]: sid=%u poolPhys=%#x srcPhys=%#llx len=%llu bpr=%u%s\n",
++							    pi, ss->id, fPool[pi].phys, (unsigned long long)phys, (unsigned long long)len, ss->bytesPerRow,
++							    (sweet_fb_p2a2 && sweet_fb_p2a2_e1) ? " (E1 NOCOPY)" : "");
+ 						}
+ 						if (sweet_fb_phase2a && (sweet_fb_phase2a_frames % 300 == 0)) {
+ 							IOLog("SWEET FB p2a: pool-flip sid=%u poolPhys=%#x bpr=%u\n", ss->id, fPool[pi].phys, dstStride);
+ 						}
++						uint64_t tfl0 = 0;
++						if (sweet_fb_p2a2 && sweet_fb_p2a2_e5) tfl0 = mach_absolute_time();
+ 						dpuFlipTo(fPool[pi].phys, NULL, dstStride);
++						if (sweet_fb_p2a2 && sweet_fb_p2a2_e5 && tfl0 != 0) {
++							uint64_t dtf2 = mach_absolute_time() - tfl0;
++							p2a2_t_flip_sum += dtf2;
++							if (dtf2 < p2a2_t_flip_min) p2a2_t_flip_min = dtf2;
++							if (dtf2 > p2a2_t_flip_max) p2a2_t_flip_max = dtf2;
++							p2a2_t_flip_cnt++;
++						}
+ 						OSSafeReleaseNULL(ss);
+ 						return;
+ 					}
+@@ -870,19 +972,27 @@
+ 						    ss->id, (unsigned long long)phys, (unsigned long long)len,
+ 						    (unsigned long long)need, ss->offset, ss->bytesPerRow);
+ 					}
++					if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) p2a2_win_rej_phys++;
+ 				} else if (flip_diag < 8) {
+ 					flip_diag++;
+ 					IOLog("SWEET FB: DPU flip reject rect: sid=%u src=%d,%d dst=%d,%d %dx%d off=%d,%d panel=%ux%u\n",
+ 					    ss->id, ssx, ssy, sdx, sdy, sw, sh, fOffX, fOffY, fWidth, fHeight);
++				} else if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
++					p2a2_win_rej_rect++;
+ 				}
+ 			} else if (ss != NULL && flip_diag < 8) {
+ 				flip_diag++;
+ 				IOLog("SWEET FB: DPU flip reject surf: sid=%u fmt=%#x bpe=%u ew=%u eh=%u %ux%u bpr=%u mem=%d\n",
+ 				    ss->id, ss->pixelFormat, ss->bytesPerElement, ss->elementWidth, ss->elementHeight,
+ 				    ss->width, ss->height, ss->bytesPerRow, ss->memory != NULL);
+-			} else if (ss == NULL && flip_diag < 8) {
++			} else if (ss != NULL && sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
++				p2a2_win_rej_surf++;
++			}
++			if (ss == NULL && flip_diag < 8) {
+ 				flip_diag++;
+ 				IOLog("SWEET FB: DPU flip reject: sid=%u not found\n", lid);
++			} else if (ss == NULL && sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
++				p2a2_win_rej_nofind++;
+ 			}
+ 			OSSafeReleaseNULL(ss);
+ 		} else {
+@@ -891,6 +1001,7 @@
+ 				layer_diag++;
+ 				IOLog("SWEET FB: DPU flip reject layers: nReal=%u mask=%#x\n", nReal, mask);
+ 			}
++			if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) p2a2_win_rej_layers++;
+ 		}
+ 		/* Not a zero-copy frame: fall through to CPU copy into boot buffer. */
+ 	}
+@@ -1050,6 +1161,31 @@
+ 	if (fDpuFlipOn && fScanoutPhys != (uint32_t)fPhys) {
+ 		dpuFlipTo((uint32_t)fPhys, NULL, fRowBytes);
+ 	}
++	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4 && p2a2_win_presents >= 300) {
++		IOLog("SWEET FB p2a2 E4/E5 300win: presents=%u nReal(0/1/2+)=%u/%u/%u mask(1/other)=%u/%u rej(layers/surf/rect/phys/nofind)=%u/%u/%u/%u/%u",
++		    p2a2_win_presents, p2a2_win_nreal0, p2a2_win_nreal1, p2a2_win_nreal2p,
++		    p2a2_win_mask1, p2a2_win_maskother,
++		    p2a2_win_rej_layers, p2a2_win_rej_surf, p2a2_win_rej_rect, p2a2_win_rej_phys, p2a2_win_rej_nofind);
++		if (sweet_fb_p2a2_e5) {
++			uint64_t mavg = p2a2_t_memcpy_cnt ? (p2a2_t_memcpy_sum / p2a2_t_memcpy_cnt) : 0;
++			uint64_t favg = p2a2_t_fence_cnt ? (p2a2_t_fence_sum / p2a2_t_fence_cnt) : 0;
++			uint64_t flavg = p2a2_t_flip_cnt ? (p2a2_t_flip_sum / p2a2_t_flip_cnt) : 0;
++			IOLog("SWEET FB p2a2 E5 ticks: fence cnt=%llu min=%llu avg=%llu max=%llu | memcpy cnt=%llu min=%llu avg=%llu max=%llu | flip cnt=%llu min=%llu avg=%llu max=%llu",
++			    (unsigned long long)p2a2_t_fence_cnt,
++			    (p2a2_t_fence_cnt? (unsigned long long)p2a2_t_fence_min : 0ULL), (unsigned long long)favg, (unsigned long long)p2a2_t_fence_max,
++			    (unsigned long long)p2a2_t_memcpy_cnt,
++			    (p2a2_t_memcpy_cnt? (unsigned long long)p2a2_t_memcpy_min : 0ULL), (unsigned long long)mavg, (unsigned long long)p2a2_t_memcpy_max,
++			    (unsigned long long)p2a2_t_flip_cnt,
++			    (p2a2_t_flip_cnt? (unsigned long long)p2a2_t_flip_min : 0ULL), (unsigned long long)flavg, (unsigned long long)p2a2_t_flip_max);
++		}
++		/* reset */
++		p2a2_win_presents = 0; p2a2_win_nreal0 = p2a2_win_nreal1 = p2a2_win_nreal2p = 0;
++		p2a2_win_mask1 = p2a2_win_maskother = 0;
++		p2a2_win_rej_layers = p2a2_win_rej_surf = p2a2_win_rej_rect = p2a2_win_rej_phys = p2a2_win_rej_nofind = 0;
++		p2a2_t_memcpy_sum = p2a2_t_memcpy_min = (uint64_t)-1; p2a2_t_memcpy_max = p2a2_t_memcpy_cnt = 0;
++		p2a2_t_flip_sum = p2a2_t_flip_min = (uint64_t)-1; p2a2_t_flip_max = p2a2_t_flip_cnt = 0;
++		p2a2_t_fence_sum = p2a2_t_fence_min = (uint64_t)-1; p2a2_t_fence_max = p2a2_t_fence_cnt = 0;
++	}
+ }
+ 
+ bool
