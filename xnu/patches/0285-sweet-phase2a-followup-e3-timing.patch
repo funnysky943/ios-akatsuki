@@ -1,0 +1,11 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-13 21:30:27.000000000 +0000
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-13 22:11:36.932386505 +0000
+@@ -661,6 +661,7 @@
+ 			IOLog("SWEET FB: scanout pool[%d] phys=%#x size=%u\n", fPoolCount-1, (uint32_t)phys, poolBytes);
+ 		}
+ 		/* E3 soak: allocate extra canonical-sized slots (never bind) */
++		sweet_fb_phase2a_check();
+ 		if (sweet_fb_p2a2 && sweet_fb_p2a2_e3) {
+ 			const mach_vm_size_t e3size = (mach_vm_size_t)16957440u;
+ 			IOLog("SWEET FB p2a2 E3: attempting 4x extra slots size=%llu (canonical) with PhysContig\n", (unsigned long long)e3size);
