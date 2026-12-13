@@ -1,0 +1,93 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0000000..1111111 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -131,6 +131,16 @@
+ 	SweetSurface *fScanoutSurface;/* retained surface currently scanned by DPU */
+ 	uint32_t      fScanoutPhys;   /* current DPU SRC0_ADDR */
+ 
++	struct PoolBuf {
++		IOBufferMemoryDescriptor *mem;
++		uint8_t *virt;
++		uint32_t phys;
++		uint32_t size;
++	};
++	PoolBuf fPool[2];
++	uint32_t fPoolCount;
++	uint32_t fPoolIdx;
++
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+@@ -301,6 +311,9 @@
+ 	fDpuFlipOn = false;
+ 	fScanoutSurface = NULL;
+ 	fScanoutPhys = (uint32_t)fPhys;
++	fPoolCount = 0;
++	fPoolIdx = 0;
++	bzero(fPool, sizeof(fPool));
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+@@ -582,6 +595,33 @@
+ 	fDpuOrigPhys = (uint32_t)fPhys;
+ 	fScanoutPhys = srcAddr;
+ 	fDpuFlipOn = (flip >= 2);
++	{
++		uint32_t poolBytes = fRowBytes * fHeight;
++		for (int pi = 0; pi < 2; pi++) {
++			IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(
++			    kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++			    (mach_vm_size_t)poolBytes, page_size);
++			if (mem == NULL) {
++				IOLog("SWEET FB: pool alloc %d failed (size %u)\n", pi, poolBytes);
++				break;
++			}
++			IOByteCount len = 0;
++			addr64_t phys = mem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
++			if (phys == 0 || phys > 0xffffffffull || (phys & 0xfff) != 0 || (uint64_t)len < poolBytes) {
++				IOLog("SWEET FB: pool %d not suitable phys=%#llx len=%llu\n", pi, (unsigned long long)phys, (unsigned long long)len);
++				mem->release();
++				break;
++			}
++			fPool[fPoolCount].mem = mem;
++			fPool[fPoolCount].virt = (uint8_t *)mem->getBytesNoCopy();
++			fPool[fPoolCount].phys = (uint32_t)phys;
++			fPool[fPoolCount].size = poolBytes;
++			bzero(fPool[fPoolCount].virt, poolBytes);
++			fPoolCount++;
++			IOLog("SWEET FB: scanout pool[%d] phys=%#x size=%u\n", fPoolCount-1, (uint32_t)phys, poolBytes);
++		}
++	}
+ 	IOLog("SWEET FB: DPU flip %s (mode=%u orig=%#x current=%#x)\n",
+ 	    fDpuFlipOn ? "enabled" : "probe-only", flip, fDpuOrigPhys, srcAddr);
+ 	return fDpuFlipOn;
+@@ -766,6 +806,27 @@
+ 						dpuFlipTo((uint32_t)phys, ss, ss->bytesPerRow);
+ 						OSSafeReleaseNULL(ss);
+ 						return;
++					} else if (fPoolCount > 0 && ss->kernelAddress() != 0) {
++						uint32_t pi = fPoolIdx;
++						fPoolIdx = (fPoolIdx + 1) % fPoolCount;
++						uint8_t *srcBase = (uint8_t *)ss->kernelAddress();
++						uint8_t *srcStart = srcBase + ss->offset;
++						uint32_t rowCopy = fWidth * 4;
++						uint32_t dstStride = fRowBytes;
++						uint32_t srcStride = ss->bytesPerRow;
++						for (uint32_t ry = 0; ry < fHeight; ry++) {
++							memcpy(fPool[pi].virt + (uint64_t)ry * dstStride,
++							    srcStart + (uint64_t)ry * srcStride, rowCopy);
++						}
++						__asm__ volatile("dsb sy" ::: "memory");
++						if (flip_diag < 8) {
++							flip_diag++;
++							IOLog("SWEET FB: DPU zero-copy via pool[%u]: sid=%u poolPhys=%#x srcPhys=%#llx len=%llu bpr=%u\n",
++							    pi, ss->id, fPool[pi].phys, (unsigned long long)phys, (unsigned long long)len, ss->bytesPerRow);
++						}
++						dpuFlipTo(fPool[pi].phys, NULL, dstStride);
++						OSSafeReleaseNULL(ss);
++						return;
+ 					}
+ 					if (flip_diag < 8) {
+ 						flip_diag++;
