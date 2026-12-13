@@ -1,0 +1,280 @@
+# Akatsuki (Sweet / SDM845, iOS 16.7.x) — True DPU Zero-Copy Scanout Plan (“no shortcuts”)
+
+**Status:** Draft design (for high-level review before implementation)  
+**Owner context:** `~/ios-akatsuki/akatsuki-dipper` (build/package work here). Follow `brg-port/AKATSUKI.md`. Do **not** touch `ios-fajita-brg/brg-port` for packaging. User flashes manually via `fastboot boot`.  
+**Goal:** Achieve **direct DPU scanout from compositor-rendered buffers** (GPU → physical scanout buffer → DPU) with **no CPU memcpy** into a temporary scanout pool as the steady-state path, improving toward near-60fps under Metal (HakiosMetal/freedreno) while preserving current stability where possible.
+
+---
+
+## 0) Reviewer context (no prior conversation needed)
+
+**What this is (plain language):** A design document for fixing display scanout on a port of iOS 16.7.x (Sweet stack) running on **Sony Xperia XZ3 (akatsuki, SDM845)** with the project’s custom XNU/kernel + userspace stack (including HakiosMetal/freedreno/GPU bring-up work). Today the system can show UI but suffers graphical artifacts/perf issues; the current “mitigation” copies compositor frames into a contiguous pool and flips the DPU to that pool (CPU memcpy). This plan proposes the **real fix**: make compositor-produced surfaces backed by a shared **scanout pool** of contiguous (WC/appropriate) physical buffers so the **DPU scans them directly** (analogous to dipper-xnu’s `fb_native=2` approach), eliminating the per-frame copy in the common path.
+
+**Key repositories / paths (absolute, on the reviewer’s machine context if mirrored similarly):**
+- Main working repo (build/package, XNU patches here): `~/ios-akatsuki/akatsuki-dipper/`
+  - XNU patches: `~/ios-akatsuki/akatsuki-dipper/xnu/patches/*.patch` (append-only style for the GPU series in practice; **always** run `python3 tools/check-hunk-counts.py xnu/patches` before pushing changes to that set).
+  - Build/packaging scripts and outputs live under `~/ios-akatsuki/akatsuki-dipper/tools/...` (e.g. `mkpayload.py`, metal/out dirs). User flashes images manually with `fastboot boot <image>`.
+  - Project rules: see `~/ios-akatsuki/akatsuki-dipper/brg-port/AKATSUKI.md` and related `AGENTS.md`/notes in that repo (constraints: no edk2-sdm845 UEFI changes, no GPT/UFS writes without approval, cmdline rules like `cpus=8`, avoid `noconsole` patterns as documented, etc.).
+- Reference implementation (dipper-xnu, Mi8/sdm845 context) used as the model for `fb_native=2`: `~/ios-akatsuki/dipper-xnu/`  
+  - Relevant sources cited in this doc: `dipper-xnu/work/hackios/xnu-src/xnu-8796.121.2/iokit/Kernel/MiniIOMobileFramebuffer.cpp`, `MiniIOSurface.h`, `MiniIOSurface.cpp`, `RedwoodGPU.cpp`.
+
+**Device/build/flash facts (important):** Images are produced in `akatsuki-dipper` tooling; the user flashes **one** boot image at a time via `fastboot boot` (no persistent writes described here unless explicitly approved). Logs are pulled from device (recovery/adb workflows referenced in repo scripts, e.g. under `~/ios-akatsuki/ios-sweet/tools/sweet-log-pull.sh` in practice). This doc is about **kernel/XNU + Sweet driver/surface changes** (and coordination) to achieve true zero-copy scanout.
+
+**Current symptoms / evidence (from instrumented test gpufix22 / kernelgpu5, ring log summarized):**
+- SweetSurface (Phase 1, patch 0282 style instrumentation): for fullscreen BGRA candidates (example)  
+  - `SWEET SURF: contig-cand id=0 1440x2880 bpe=4 bpr=5888 off=0 sz=16957440 try=1`  
+  - `SWEET SURF: contig alloc failed id=0, fallback`  
+  - `SWEET SURF: seg id=0 phys=0xf74c4000 len=16384 off=0 need=16957440`  
+  (Repeated for other fullscreen ids/formats in that log set.) Interpretation: kernel-allocated compositor surfaces are **not physically contiguous** over the full frame; direct DPU scanout from them is not possible with current allocation.
+- SweetFramebuffer: allocated scanout pools and used CPU-copy fallback, e.g.  
+  - `SWEET FB: scanout pool[0] phys=0xb75f0000 size=16588800`, `SWEET FB: scanout pool[1] phys=0xb8644000 size=16588800`  
+  - `SWEET FB: DPU zero-copy via pool[...] : ... srcPhys=... len=16384 bpr=5888 ...` (meaning: copy compositor content into pool, then flip DPU to pool). This is the **workaround** this plan aims to replace with true zero-copy (compositor/GPU writes into scanout-capable pool buffers that DPU scans directly).
+
+### Review summary (2026-12-13, external AI review — incorporated below)
+- **Verdict:** CONDITIONAL GO. Diagnosis/direction sound; **do not start implementation as previously written** until Phase 2a instrumentation + gate data and key correctness decisions are done.
+- **Key shifts from the original draft:**
+  - Insert **Phase 2a (instrumentation only, default-off)** before any behavioral change; use data to gate Phase 2b.
+  - **Move up into Phase 3 prerequisites (do not defer to “hardening”):** swap-complete/retire semantics + minimal hold/retire model, GPU-completion wait before flip (confirm), and explicit eligibility predicate with reject reason codes.
+  - **Keep the copy path permanently** (wrapped/odd formats/multi-layer and as safety fallback); do not remove it as a long-term goal.
+  - **Do not unify `fPool[2]` (current copy destination pool) with new scanout-pool slots in Phase 2**; keep them separate until Phase 3 validated (add `dst != src` assert in copy path). Cache attribute is a **Phase 2 decision** (decide from who writes: CPU vs GPU, and pick one mapping helper for kernel/user/GPU).
+  - Patch plan should be split into **default-off steps** (example naming `0283` instrumentation, `0284` registry only, `0285` create-path binding, `0286` direct flip) with `tools/check-hunk-counts.py xnu/patches` after each and clean-tree apply/build sanity checks.
+- **Top unresolved items called out by review (must address):** eligible-frame frequency (`nReal!=1`) and per-scene breakdown; retire/slot lifetime hazards; eligibility by dims/format alone is a trap (creator/properties/FB selector path); cache coherency; GPU render layout (linear vs tiled/UBWC) risk; hidden work in copy path (stride/alpha/swizzle/`b3a8`); memory budget across boots; panel/TE/present model and DPU pipe/SMMU facts; perf not yet measured vs copy cost.
+
+**What you are reviewing:** The technical design/plan below (phases, risks, validation) **as updated by this review summary**. Please be explicit about: (a) correctness of the dipper mapping, (b) missing steps/risks for Sweet/Akatsuki specifics (DPU constraints, formats like BGRA vs b3a8, wrapped client surfaces, multi-layer composition), (c) whether phases are safely ordered, (d) concrete changes you would require before implementation (“green light”), and (e) any alternative designs that are safer/faster to reach the goal.
+
+---
+
+## 1) Current state (as of gpufix22 / kernelgpu5 instrumented runs)
+
+### Hardware / platform (from project notes)
+- Sony Xperia XZ3 (akatsuki, SDM845), iOS 16.7.16 (Sweet stack).
+- Display pipeline: SweetFramebuffer (`AppleCLCD` / IOMobileFramebuffer-style user client) driving DPU/MDSS path used in this tree; SweetSurface provides IOSurface-like surfaces to clients (backboardd/SpringBoard/CoreAnimation paths).
+- GPU: Adreno 630 via HakiosMetal/freedreno; packaging uses `mkpayload.py`, ADT `tools/metal/out/akatsuki-gpu-lowmem.adt`, blobs under `/home/sky/gpu-fw/`, cmdline conventions documented in `AKATSUKI.md`.
+
+### What is working now (recent)
+- **0279 + 0280:** SweetFramebuffer allocates a small **contiguous scanout pool** (`fPool[2]`, allocated via contiguous IOBMDs < 4GB in the patched behavior) and, when a compositor surface is not directly flippable to DPU, **copies** the compositor’s CPU-mapped pixels into a pool buffer then flips DPU to the pool (`SWEET FB: DPU zero-copy via pool[...]` in logs). Pool allocations logged (e.g. `scanout pool[0] phys=... size=...`).
+- This avoids the old hard rejects in some cases but is still **CPU memcpy per presented frame** (expensive) and is a workaround, not the final fix.
+
+### What Phase 1 (0282) showed (gpufix22 ring log excerpts summarized)
+- For fullscreen BGRA-ish compositor candidates (e.g. 1440×2880, bpe=4, bpr 5760/5888, off=0, sz ~16.9MB):
+  - `SWEET SURF: contig-cand ... try=1`
+  - `SWEET SURF: contig alloc failed id=..., fallback` (attempted `kIOMemoryPhysicallyContiguous`)
+  - `SWEET SURF: seg id=... phys=... len=16384 off=0 need=bpr*height` (e.g. need 16957440)
+- **Conclusion:** compositor-created kernel surfaces are **not physically contiguous** over the full required span; SweetSurface’s contiguous allocation attempts fail for these cases in practice. Therefore the DPU cannot directly scan the compositor’s surface; the CPU-copy-into-pool fallback is the only current path to a contiguous scanout buffer.
+
+### Observed presentation behavior (relevant)
+- Many frames go through pool fallback copy + DPU flip to pool (good for DPU path stability) but performance remains poor relative to target.
+- Some `nReal!=1` / multi-layer mask cases still reject in DPU layer composition paths (seen in earlier logs), causing additional fallback complexity (details to be re-verified against latest kernel logs when iterating).
+
+### Key code locations (current tree snapshots referenced)
+- `xnu/iokit/Kernel/arm/SweetSurface.cpp` (create/wrap, kernel allocation path, wrapping client memory paths)
+- `xnu/iokit/Kernel/arm/SweetSurface.h`
+- `xnu/iokit/Kernel/arm/SweetFramebuffer.cpp` (+ related headers/classes in tree)
+- Patches live under `akatsuki-dipper/xnu/patches/` (append-only rule for GPU patch series after 0236 context; always validate with `tools/check-hunk-counts.py xnu/patches` before pushes as per repo workflow).
+
+---
+
+## 2) Reference: dipper-xnu `fb_native=2` (what it does — “no shortcuts” analog)
+
+**Reference paths (local):**  
+- `dipper-xnu/work/hackios/xnu-src/xnu-8796.121.2/iokit/Kernel/MiniIOMobileFramebuffer.cpp`  
+- `dipper-xnu/work/hackios/xnu-src/xnu-8796.121.2/iokit/Kernel/MiniIOSurface.h/.cpp`  
+- `dipper-xnu/work/hackios/xnu-src/xnu-8796.121.2/iokit/Kernel/RedwoodGPU.cpp` (coordination notes)
+
+### 2.1 Scanout pool registered by framebuffer/driver
+- When enabled (`fb_native>=2`, with required flip/mailbox/boot-FB conditions), the display driver computes native source size/stride (e.g. 1125×2436, stride 4608 in that mode; may vary with `fb_dpu` scaling path), `slotSize = round_page(stride*srcH)`.
+- Registers up to **4 WC/contiguous scanout slots** via `MiniIOSurfaceRegisterScanPool(width,height,stride,bytes,slots,count)`:
+  - Up to 2 slots carved/mapped from a reserved splash/boot region area as **Write-Combined** kernel mappings (physical ranges wrapped and mapped WC).
+  - Up to 2 slots allocated as **contiguous < 4GB** buffers via `IOBufferMemoryDescriptor` with physically contiguous + WC-related options, zeroed, validated.
+- On success: sets native/zero-copy flags, configures DPU scaler/stride state as needed, keeps fallback/base mappings for quiesce/fallback behavior.
+
+### 2.2 IOSurface allocation backs matching surfaces from the pool
+- `MiniIOSurfaceRegisterScanPool` stores slots (descriptors/maps/kvirt/phys, in-use).
+- `surfaceCreate()` (kernel/non-wrapped path): if properties match pool criteria (e.g. non-wrapped, single plane, offset 0, BGRA, matching W/H/stride constraints, cache mode set for realtime/WC intent as in that code path), it **acquires a free pool slot**, allocates only the **shared state page** normally, sets `pixelDesc/kvirt/phys/writeCombined/scanSlot`, uses pool slot size. On surface free, releases the slot (`scanPoolRelease`). Hit/miss logging exists.
+- `MiniIOSurfaceCreateScanout(...)` forces matching props and calls `surfaceCreate()` to obtain pool-backed scanout surfaces when available (used by framebuffer for default surfaces in that mode).
+
+### 2.3 GPU coordination (relevant concepts)
+- `displayReaders` tracks how many times display holds a surface (latched/pending). `RetainDisplay/BeginDisplay/EndDisplay` manage holds.
+- If GPU must write a surface currently held by display and it’s a scanout pool surface (`pixelPhys != 0` in that context), the GPU path may poll/latch, call `evictSurface()` when appropriate, and use wait hints (TE-aware) to allow DPU to release the surface. 
+- GPU skips cache flushes for `writeCombined`/scanout-pool-style surfaces in the relevant paths.
+
+### 2.4 Present path chooses zero-copy when eligible
+- For a **single fullscreen bottom-layer** frame that is directly scanout-capable (has `pixelPhys != 0`, correct format/size/stride/offset/alignment/bounds vs native pool config, full src/dst), framebuffer does **direct zero-copy flip**: programs DPU (scaler/stride as needed), latches the surface into scan chain with display holds, manages TE/mailbox and retirement of old surfaces. No CPU copy.
+
+### 2.5 Net effect
+Compositor/GPU renders into pool-backed IOSurfaces (phys known, WC/contiguous). DPU scans those same buffers. Pool slots are finite and reused via acquire/release; contention coordinated via eviction/holds. This is the target class of solution (not a “copy into pool every frame” workaround).
+
+---
+
+## 3) Design goals and non-goals
+
+### Goals
+- **G1 (primary):** Enable **direct DPU scanout** from buffers that the compositor/GPU stack actually produces for fullscreen presentation when feasible, reducing/eliminating the per-frame CPU memcpy currently used in the SweetFramebuffer pool fallback for that case (subject to Phase 2a gate data).
+- **G2:** Use a **bounded pool** of contiguous (and appropriately mapped) scanout buffers with clear lifecycle (acquire/assign tied to safe ownership, release on true end-of-ownership) analogous in spirit to dipper.
+- **G3:** Preserve correctness: DPU receives valid phys/stride/format/off0 semantics; no visual corruption from wrong stride, wrong offsets, tearing, or stale-slot pixel leaks across allocations.
+- **G4:** Keep changes **append-only** in the established patch workflow (`xnu/patches/…`), validate with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; prefer split **default-off** steps (e.g. `0283` instrumentation, `0284` registry only, `0285` create-path binding, `0286` direct flip) with clean-tree apply/build sanity checks between steps. Follow `AKATSUKI.md` and packaging rules.
+- **G5:** Instrumentation first: add logs/metrics to prove eligibility rates, allocation success, phys/len/stride/format details, timing (memcpy/flip/wait aggregates), and direct-vs-fallback decisions with reject reason codes (build on 0282-style detailed logs).
+
+### Non-goals (explicit)
+- **NG1:** **Keep the CPU-copy-into-pool path permanently** as a fallback for wrapped/client-memory surfaces, non-canonical formats/sizes, multi-layer/composition cases not handled by direct flip, and as a safety net. Do **not** remove it; only demote it from the primary path for eligible frames.
+- **NG2:** Do not redesign the entire compositor/GPU architecture in one step; prefer incremental phases (Phase 2a instrumentation → 2b pool+backing with behavior unchanged for display output → 3 direct flip with prerequisites → 4 edge cases → 5 hardening/tuning).
+- **NG3:** Do not touch unrelated areas (edk2-sdm845 UEFI, GPT, UFS writes, etc.) without explicit approval.
+
+---
+
+## 4) Proposed architecture for Akatsuki/Sweet (target)
+
+### 4.1 Components to extend
+1. **SweetFramebuffer (display driver side)**  
+   - Owns (or registers) a **separate scanout pool for compositor surfaces** (do **not** unify with the existing `fPool[2]` copy destination until Phase 3 is validated). Recommended initial pool size N decided from Phase 2a data (reviewer suggests starting at 3 if supported); each slot is a contiguous physical buffer of a **canonical** layout (to be frozen after 2a: match observed compositor fullscreen BGRA, e.g. 1440×2880, bpe 4, **bpr 5888** as seen — verify exact bpr source/alignment; note 5760 tight vs 5888 padded).  
+   - Stores per-slot: `phys`, kernel `virt`/mapping, `size/bytesPerRow/height`, cache attributes (chosen in Phase 2 from write pattern: CPU vs GPU writes; use **one mapping helper** for kernel/user/GPU), plus a **slot state machine** with locks (e.g. FREE / ASSIGNED / DISPLAYED with hold count / RETIRING as appropriate) and rules for release timing.  
+   - Provides internal APIs: init/register pool, acquire for an eligible request (policy must be stricter than “dims+format only”), release only when ownership ends safely, query slot info. Consider whether to source some slots from the boot/splash reserved region if free/usable (verify memory map) in addition to/alternative to IOBMD allocation.
+   - In present/DPU flip logic (Phase 3): prefer **direct flip to a pool-backed surface’s phys** only when eligible and retire/hold rules satisfied; otherwise fall back to the existing copy path. Keep copy path intact.
+   - **Add `dst != src` assert** in any copy path that might reference pool buffers during transition work.
+
+2. **SweetSurface (IOSurface-like layer)**  
+   - Holds optional pool-backing metadata per surface instance (slot id, stored phys/bpr/size, ownership flags). Slot release must be tied to **descriptor/subrange ownership lifetime** (not only `SweetSurface::free()` if userspace/GPU can retain mappings/descriptors) — design explicitly; pool memory is never returned to VM, only slot state toggles. On acquire, **clear/zero the slot** to avoid leaking prior pixels.
+   - **Kernel-allocated (non-wrapped) create path:** when properties match the **canonical scanout pool layout** **and** satisfy an eligibility policy (not dims/format alone): prefer deterministic assignment if the stack provides an FB/user-client “create scanout/default surface” selector (investigate in 2a); otherwise guarded heuristic match with strict checks and reject reason logging. If a slot is assigned, back the surface with that slot’s memory so kernel VA and framebuffer-visible phys are consistent (use the chosen cache/mapping strategy).
+   - **Wrapped client memory (`IOSurfaceAddress` / wrap paths):** do **not** pool-back by default; remain on fallback/copy path (permanent). Optionally track for metrics.
+   - Registry/API between FB and Surface should be lock-protected (C-linkage style acceptable) with clear ownership.
+
+3. **Eligibility (do not do “dims+format only”)**  
+   Must be defined before Phase 2b coding, using at minimum: canonical dims/stride/bpr/format/offset/plane rules, **creator/role filtering** (avoid stealing slots for snapshots/app-switcher artifacts unless intended), and if available **IOSurfaceMemoryRegion / PurpleGfxMem-like tagging** or an explicit FB-provided allocation path. Determine whether CoreAnimation/backboardd obtains surfaces via a specific user-client selector and route that path to pool allocation if so.
+
+4. **Cache attribute (Phase 2 decision)**  
+   Choose based on who writes presented surfaces (GPU via Metal/HakiosMetal vs CPU):  
+   - If **GPU-only writes** into scanout buffers, WC-like behavior may be appropriate but must match **all** mappings (kernel, user IOSurface mappings, GPU) and be coherent with DPU reads on this hardware path.  
+   - If **CPU** writes/blends into them, WC is harmful; cached mapping requires explicit cache clean before flip (e.g. tied to lock/unlock/swap semantics).  
+   Pick **one mapping helper** used everywhere. Validate against HakiosMetal render target layout (linear vs tiled/UBWC) — UBWC/tiled from GPU is incompatible with DPU reading linear BGRA unless resolved; confirm what is actually presented.
+
+5. **Coordination (GPU/display contention) — prerequisites pulled into Phase 3**  
+   - Dipper uses `displayReaders`, eviction/waits, and GPU skips flushes for WC scanout in coordinated paths. In Sweet/HakiosMetal the cooperation is **unknown**.  
+   - **Before Phase 3 direct flip is enabled:** define swap-complete/retire semantics (old surface not reusable/freeable in effect until DPU has latched the new one / appropriate retire point), add a **minimal hold/retire model** (e.g. per-slot DISPLAYED/RETIRING with counts), and **confirm/add a GPU-completion wait before flip** if the current path does not guarantee the compositor/GPU finished writing the presented surface.  
+   - Defer speculative eviction logic to Phase 5 only if testing shows hazards; otherwise document hazards and test them.
+
+### 4.2 Canonical pool layout (finalize after Phase 2a)
+Use Phase 2a surface census (all fullscreen variants: formats like `0x42475241` BGRA, `0x62336138` b3a8 if seen, bpr values). Start with the dominant case (observed 1440×2880, bpe 4, bpr **5888**, off 0). Clarify whether bpr is chosen by clients vs kernel alignment rules. Note ~16.9 MB class sizing in logs but be precise (5760*bpp would differ). Decide single canonical pool vs multiple classes only if data requires; prefer single class + fallback.
+
+### 4.3 Data flow (target, steady state)
+1. Eligible client creates/obtains a scanout-capable surface → SweetSurface assigns a free pool slot (cleared) → surface backed by slot phys/mapping (canonical cache attrs).
+2. GPU/CPU produces pixels into that buffer (per chosen write model).
+3. On present/swap, SweetFramebuffer: if eligible + pool-backed + retire/hold rules allow → direct DPU flip to slot phys/stride (Phase 3). Else → permanent fallback path (copy/composite into `fPool[2]` or existing behavior), unchanged semantics.
+4. Slot returns to FREE only after retire/hold rules allow (no display hold, and any required GPU wait satisfied per policy).
+
+### 4.4 Fallback policy (permanent)
+- **Always keep** the existing CPU-copy/composite fallback (`fPool[2]` and related paths) for: wrapped surfaces, ineligible formats/sizes/strides, multi-layer cases not directly flippable, pool exhaustion, and as an emergency path. Gate new direct path with a boot-arg (e.g. `sweetfb_zc=0/1`) for A/B and first-frame-after-boot/wake safety (start through fallback, then enable after validation as designed).
+- Log loudly (rate-limited, with reject reason codes) on fallback usage in the new paths.
+
+---
+
+## 5) Phased implementation plan (revised)
+
+### Phase 2a — Instrumentation only (default-off), no display behavior change
+**Objective:** collect evidence to justify/go or stop, before allocating pool-backed surfaces in the compositor path.
+
+- Ship as an append-only patch (e.g. `0283-...`) behind a boot-arg (default off), rate-limited logs (no per-frame spam in the ring where it hurts timing). Run `python3 tools/check-hunk-counts.py xnu/patches` after edits.
+- **Surface census (SweetSurface):** on create/free log keys present in the property dict (at least the ones you already inspect), allocation path (kernel-alloc vs wrapped), creator identity if available (pid/name/task hints), surface id, dims/format/bpr/offset/size/plane info. Correlate with flip logs by id.
+- **Per-scene/aggregate layer histogram (SweetFramebuffer):** for presented/swap context record `nReal`, mask presence/value/behavior, per-layer format/rect/src/dst/mask flags, and a **would-be direct-eligible?** evaluation with **one reject reason code** per failing predicate (even if direct flip not implemented). Emit 1 Hz aggregates or periodic summaries; avoid logging every frame at full verbosity.
+- **Contig-alloc diagnostics (SweetSurface):** on failures log `kr`, free page counts / largest free run / time since boot / max phys of returned segments if obtainable; log segment count to distinguish fragmentation from <4GB issues (`len==16384` alone is ambiguous). Optional guarded **diagnostic-only** retry without <4GB mask when explicitly enabled (clearly labeled, not for shipping behavior).
+- **Timing aggregates (1 Hz):** `mach_absolute_time` around memcpy, around flip/commit, around vsync/TE waits if identifiable; report min/avg/max or counts.
+- **Tests/scenes:** lock screen, home, scrolling, app fullscreen, keyboard, Control Center, app-launch animation (and respring once). Do **not** change visible behavior except logs.
+- **Go/no-go (write thresholds before looking at data, example starting point):** proceed to 2b only if in key interactive scenes (home/scroll/app fullscreen) a large majority of frames are single-layer eligible **and** memcpy+wait is a material share of frame time (tune numbers after first data). If eligible frames are rare or copy is not the bottleneck, stop and evaluate alternatives (e.g. A/C/D/E in §6).
+
+**Validation:** logs captured via `ios-sweet/tools/sweet-log-pull.sh` (or documented method); attach summarized tables/histograms to the plan notes or PR description.
+
+### Phase 2b — Scanout pool registry + SweetSurface backing (behavior-neutral for final output until Phase 3)
+**Objective:** pool-backed compositor surfaces become possible without changing what users see except via temporary debug paths if any; **no direct DPU flip from pool-backed surfaces yet** except behind explicit debug (optional) — default path still uses existing copy/fallback behavior.
+
+- Append-only patch(es), default-off flags where risky. `check-hunk-counts.py` after each.
+- Define lock-protected FB↔Surface scanout pool API (C-style). **Keep `fPool[2]` separate** from this pool. Add `dst != src` assert in copy path.
+- Implement slot state machine, clear-on-acquire, ownership via descriptor/subrange lifetime (do not release solely in `SweetSurface::free()` if mappings may outlive it). Pool memory never freed to VM.
+- Choose **cache attribute in this phase** (from 2a: who writes?). One mapping helper for kernel/user/GPU. Confirm GPU render layout expectations (linear BGRA) vs HakiosMetal realities.
+- Implement eligibility **strictly** (canonical layout + creator/role/properties/tags or FB selector path if found). Log reject reason codes.
+- In kernel-alloc create path, attempt to assign pool slot when eligible; on success back surface by slot (shared state separate). On failure fall back to current behavior with clear logs.
+- Validate: pool-backed surfaces created/freed, no leaks across respring (≥20) and multi-process create/free, logs show phys in pool range and span `bpr*height`. Still presenting via old copy path by default.
+
+### Phase 3 — Direct DPU flip from pool-backed surfaces (with prerequisites met)
+**Objective:** eligible fullscreen pool-backed presented surfaces flip DPU directly to slot phys (no memcpy) when safe.
+
+**Prerequisites (must be satisfied before enabling):**
+- Swap-complete/retire semantics documented and implemented: old surface not treated as reusable until DPU latched/retired appropriately (minimal hold/retire model on slots).
+- GPU-completion wait before flip confirmed/added if required by the stack.
+- Eligibility predicate is explicit list with reject reason codes: e.g. nReal==1, full src/dst, canonical dims/bpr/format, offset 0, pool-backed, and any mask/blend policy decided (opaque base / X-format choice to avoid darkening on alpha<255).
+- Boot-arg kill switch `sweetfb_zc=0/1` (default per your rollout plan), first frame after boot/display wake goes through fallback, and copy path remains permanent.
+
+**Implementation:** direct flip path for eligible cases; log `SWEET FB: direct flip ... slot=... phys=... sid=... bpr=...`; on any reject use fallback with reason. Do **not** remove fallback code.
+
+**Validation:** logs show direct flips for target scenes; visual tests (color bars, slow horizontal motion for tearing, 30-min soak), respring/jetsam cycles, compare against gpufix22 behavior (reduction of `via pool memcpy` on primary path).
+
+### Phase 4 — Multi-layer, formats, and edge cases (informed by 2a)
+- Use 2a data to decide: CPU composite into a pool slot when multi-layer needed (pragmatic A) vs explore DPU multi-layer paths for small overlays (evaluate feasibility) vs keep fallback. Quantify how often fallback frames occur.
+- Handle `b3a8`/wide formats: classify (native DPU support? convert into canonical pool buffer? or permanent fallback) based on data and hardware capability.
+- Wrapped client memory remains fallback (fullscreen video out of scope unless data demands).
+- Revisit panel mode/TE behavior if artifacts appear under direct flip timing changes.
+
+### Phase 5 — Hardening, tuning, and performance (renamed scope)
+- Retire/hold and GPU-wait work is done in Phase 3 prerequisites where needed; Phase 5 covers: hazard table for “who may write a held slot?” tests, pool-size tuning (2→3→4) from thrash/leak/respring data, cache/DMA maintenance documentation (`dsb`/flush rules) aligned with mappings, eviction only if proven necessary (not speculative). 
+- Operational tests: suspend/resume/display re-init, panic/debug console impact review, respring/jetsam loops, boot-FB→compositor handoff.
+- Performance validation: frame-interval histograms, dropped frames, flip-to-latch/TE latency if measurable, CPU time in present path — not just subjective feel.
+
+---
+
+## 6) Risks and mitigations (augmented)
+
+| Risk | Mitigation |
+|------|------------|
+| Eligible frames rare (`nReal!=1` or overlays/masks dominate) | Phase 2a histogram per scene; if rare, deprioritize full zero-copy and evaluate DPU multi-layer or other optimizations (see §6 notes). |
+| Retire/slot reuse before DPU done → tearing/corruption | Phase 3 prerequisites: documented retire semantics + minimal hold model; do not enable direct flip without them. |
+| Slot lifetime/aliasing (GPU or userspace retains mappings after “free”) | Tie release to descriptor/subrange holder lifetime; never free pool VM; clear slots on acquire; audit GPU kext retains in 2a/2b. |
+| Eligibility by dims/format alone picks wrong surfaces (snapshots, switcher cards) | Strict policy: creator/role/properties/tags or FB selector path; verify `IOSurfaceMemoryRegion`/equivalents in dumps. |
+| Cache coherency (kernel/user/GPU mismatched attributes) | Choose cache mode in Phase 2 from write pattern; one mapping helper everywhere; document clean/flush rules; validate with HakiosMetal behavior. |
+| GPU renders tiled/UBWC; DPU expects linear BGRA | Confirm render target layout in practice; if not linear, direct scanout of those buffers is wrong without resolve—keep fallback or add resolve path (separate design). |
+| Hidden copy work (stride repack 5760↔5888, alpha/swizzle, `b3a8`) | Audit copy path in 2a; direct flip must match exact semantics or route to fallback/convert; pick X-format/opaque blend policy to avoid dark base layer. |
+| Contiguous/WC allocation fails or <4GB/fragmentation issues | Reuse 0279/0280 strategies; log `kr`, free run, time, segment count, max phys; consider splash-region carveout source carefully; allow smaller N with fallback. |
+| Pool exhaustion / thrashing | Log acquire-miss rates; size N from 2a max-alive + swapchain/in-flight; consider larger N or alternative allocation (carveout). |
+| Physical budget on SDM845 (<4GB DRAM pressure) | Measure allocation success over ~10 boots for N=2,3,4; account for carveouts. |
+| Panel/TE/present model unknown → timing artifacts | Document video vs command mode, TE handling, flip completion semantics in 2a/early 2b before Phase 3. |
+| Performance target unmeasured (copy may not be bottleneck) | Phase 2a timing aggregates; proceed only if memcpy+wait significant. |
+| Regression in copy-fallback path | Keep fallback permanent; `dst != src` asserts during transition; test respring/jetsam loops. |
+
+**Additional notes (from review):** `b3a8` (0x62336138) needs bpe/channel/layout confirmation; if not natively DPU-friendly, treat as fallback/convert case. Splash/boot-reserved region (~0x9d400000 area on some SDM845 platforms, ~36 MB) may be a candidate slot source only after verifying it’s free post-ExitBootServices and not owned by VM—verify in memory map/ADT. Let’s also update Section 7 and 8.
+
+## 7) Validation checklist (per phase)
+
+- `python3 tools/check-hunk-counts.py xnu/patches` passes before any push (per repo rules). Also do a clean-tree apply/build sanity check for the patch series step you changed when practical.
+- For each test build: provide **exactly one** boot image and **exact** `fastboot boot ...` command; include cmdline notes (`cpus=8`, no `noconsole`/required `sweetfb_noconsole=1` behavior as per `AKATSUKI.md`, plus any test boot-args like `sweetfb_phase2a=1`, `sweetfb_zc=0/1`).
+- Log pulls via `ios-sweet/tools/sweet-log-pull.sh` (or documented method). Prefer rate-limited/aggregated logs for timing; search for phase tags:
+  - **Phase 2a:** surface census keys, creator hints, allocation paths, contig diag (`kr`, free run, seg count, max phys), 1 Hz timing aggregates, layer histogram + reject reason codes (per scene).
+  - **Phase 2b:** `scanpool-*` (cand/acq ok/fail/rel), pool phys ranges, no unintended display changes, respring/jetsam leak checks.
+  - **Phase 3:** chosen direct-flip tag (e.g. `direct flip ...`), reduction/absence of primary-path `DPU zero-copy via pool[...] memcpy` for eligible frames, retire/hold logs if added, boot-arg A/B results.
+- Functional/visual: lock screen, home, scroll, app launch/fullscreen, keyboard, Control Center; check color/alpha/swizzle, tearing (slow horizontal bar), 30-min soak for Phase 3+. Note artifacts/hangs.
+- Performance: use Phase 2a aggregates to decide go/no-go; in Phase 3+ report frame-interval/dropped-frame observations and any measured flip/CPU time if available (avoid “subjective only” as the sole metric where possible).
+- Operational: respring loop (≥20), jetsam/respring cycles, suspend/resume/display wake tests as applicable, and note boot-FB→compositor handoff behavior.
+
+---
+
+## 8) Open questions (to resolve)
+
+1. **Canonical surface format(s)/bpr:** from Phase 2a census confirm all fullscreen variants (BGRA `0x42475241`, `b3a8` `0x62336138`, others), exact bpr choices (who sets: clients vs kernel alignment), and whether to use single canonical class + fallback or multiple. Note logs showed bpr 5888 vs tight 5760 sizing questions.
+2. **Cache attribute + mapping ownership:** WC vs cached decided in Phase 2 from write pattern (GPU vs CPU). One mapping helper for kernel/user/GPU; validate HakiosMetal render target layout (linear vs tiled/UBWC) and DPU read expectations.
+3. **Pool ownership/API boundary:** SweetFramebuffer owns pool memory and exposes lock-protected APIs to SweetSurface (or shared module) — choose minimal coupling matching Sweet code style; document slot state machine.
+4. **Coordination now?** Determine via 2a/early tests whether GPU can write held scanout slots concurrently with DPU scan causing artifacts; Phase 3 requires retire/hold + GPU wait confirmation before direct flip.
+5. **`fPool[2]` relationship:** **keep separate** from new scanout-pool slots through Phase 3 validation; add `dst != src` asserts. Revisit unification only after design review if ever.
+6. **Multi-layer composition:** Phase 4 decision driven by 2a (frequency of `nReal!=1`/masks); options include pragmatic CPU composite into a pool buffer then flip, or DPU multi-layer where feasible for small overlays — quantify first.
+7. **Panel/present model:** video vs command mode DSI, TE handling, when present “completes” relative to latch/retire (needed for Phase 3 semantics).
+8. **FB/user-client selector for scanout surfaces:** does backboardd/CoreAnimation request default/scanout surfaces via a specific IOMobileFramebuffer selector? If yes, route to pool allocation for determinism.
+9. **Splash/boot region as slot source:** verify memory map (e.g. SDM845 splash area ~0x9d400000 class reservations) is free post-ExitBootServices and not VM-owned before using it.
+10. **Physical budget:** allocation success over ~10 boots for N=2,3,4 under real boot conditions.
+11. **`b3a8` handling:** confirm layout/support; classify native DPU vs convert vs fallback.
+
+---
+
+## 9) References (local)
+- `~/ios-akatsuki/akatsuki-dipper/docs/display-native-zero-copy-plan.md` (this file), `~/ios-akatsuki/akatsuki-dipper/NOTES*.md`, `~/ios-akatsuki/akatsuki-dipper/PORTING.md`, `~/ios-akatsuki/akatsuki-dipper/AGENTS.md`, `~/ios-akatsuki/akatsuki-dipper/brg-port/AKATSUKI.md`.
+- `~/ios-akatsuki/dipper-xnu/work/hackios/xnu-src/xnu-8796.121.2/iokit/Kernel/MiniIOMobileFramebuffer.cpp`
+- `~/ios-akatsuki/dipper-xnu/work/hackios/xnu-src/xnu-8796.121.2/iokit/Kernel/MiniIOSurface.cpp`, `MiniIOSurface.h`, `RedwoodGPU.cpp`
+- Prior patches in `~/ios-akatsuki/akatsuki-dipper/xnu/patches/` (0276–0282 context) and ring logs under `~/ios-akatsuki/ring-gpufix*.txt`.
+
+---
+
+*End of draft (updated 2026-12-13 with external review). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*

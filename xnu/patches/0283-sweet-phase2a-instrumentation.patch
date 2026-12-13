@@ -1,0 +1,100 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-13 05:26:22.000000000 +0000
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-13 17:31:12.611258328 +0000
+@@ -504,6 +504,19 @@
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+ 
++static int sweet_fb_phase2a = -1;
++static uint64_t sweet_fb_phase2a_frames;
++static void sweet_fb_phase2a_check(void)
++{
++	if (sweet_fb_phase2a < 0) {
++		sweet_fb_phase2a = 0;
++		PE_parse_boot_argn("sweetfb_phase2a", &sweet_fb_phase2a, sizeof(sweet_fb_phase2a));
++		if (sweet_fb_phase2a) {
++			IOLog("SWEET FB: phase2a instrumentation enabled\n");
++		}
++	}
++}
++
+ /*
+  * GPU-rendered IOSurfaces are normal cached memory (IOBufferMemoryDescriptor).
+  * The GPU writes via DMA/SMMU, so the CPU's cached alias may be stale; clean
+@@ -701,6 +714,7 @@
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	sweet_fb_phase2a_check();
+ 
+ 	static int console_only = -1;
+ 	/*
+@@ -856,6 +870,9 @@
+ 				IOLog("SWEET FB: DPU flip reject layers: nReal=%u mask=%#x\n", nReal, mask);
+ 			}
+ 		}
++		if (sweet_fb_phase2a && (++sweet_fb_phase2a_frames % 300 == 0)) {
++			IOLog("SWEET FB p2a: present-sample nReal=%u mask=%#x\n", nReal, mask);
++		}
+ 		/* Not a zero-copy frame: fall through to CPU copy into boot buffer. */
+ 	}
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp	2026-12-13 05:26:22.000000000 +0000
++++ b/iokit/Kernel/arm/SweetSurface.cpp	2026-12-13 17:26:53.184516331 +0000
+@@ -78,6 +78,18 @@
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
++static int sweet_surf_phase2a = -1;
++static void sweet_surf_phase2a_check(void)
++{
++	if (sweet_surf_phase2a < 0) {
++		sweet_surf_phase2a = 0;
++		PE_parse_boot_argn("sweetfb_phase2a", &sweet_surf_phase2a, sizeof(sweet_surf_phase2a));
++		if (sweet_surf_phase2a) {
++			IOLog("SWEET SURF: phase2a instrumentation enabled\n");
++		}
++	}
++}
++
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
+ void
+@@ -687,6 +699,24 @@
+ 		IOLog("SWEET SURF: create: bad property dictionary (%u bytes)\n", len);
+ 		return kIOReturnBadArgument;
+ 	}
++	sweet_surf_phase2a_check();
++	if (sweet_surf_phase2a) {
++		char pname[32];
++		proc_selfname(pname, sizeof(pname));
++		uint64_t p2a_ts = mach_absolute_time();
++		IOLog("SWEET SURF p2a: create caller=%s parentID=%u propsCount=%u ts=%llu\n",
++		    pname, args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0,
++		    props->getCount(), (unsigned long long)p2a_ts);
++		const char *keys[] = {"IOSurfaceWidth","IOSurfaceHeight","IOSurfaceBytesPerRow",
++		    "IOSurfacePixelFormat","IOSurfaceBytesPerElement","IOSurfaceOffset",
++		    "IOSurfaceAllocSize","IOSurfacePlaneCount","IOSurfaceCacheMode","IOSurfaceAddress","IOSurfaceMemoryRegion","IOSurfaceName"};
++		for (unsigned ki = 0; ki < sizeof(keys)/sizeof(keys[0]); ki++) {
++			OSObject *v = props->getObject(keys[ki]);
++			if (v != NULL) {
++				IOLog("SWEET SURF p2a: prop %s = %p (%s)\n", keys[ki], v, v->getMetaClass()->getClassName());
++			}
++		}
++	}
+ 
+ 	SweetSurface *s = sweet_surface_alloc();
+ 	if (s == NULL) {
+@@ -858,6 +888,11 @@
+ 		bpr = (uint32_t)size;
+ 	}
+ 	SweetSurface *s = sweet_surface_alloc();
++	sweet_surf_phase2a_check();
++	if (sweet_surf_phase2a) {
++		IOLog("SWEET SURF p2a: wrap sel=%u addr=%#llx size=%llu w=%u h=%u fmt=0x%x bpe=%u bpr=%u\n",
++		    selector, (unsigned long long)address, (unsigned long long)size, width, height, format, bpe, bpr);
++	}
+ 	if (s == NULL) {
+ 		return kIOReturnNoMemory;
+ 	}
