@@ -1,0 +1,75 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-14 02:47:56.726969946 +0000
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-14 03:21:22.635063337 +0000
+@@ -773,6 +773,9 @@
+ 	}
+ 	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
+ 		p2a2_win_presents++;
++		if ((p2a2_win_presents % 10) == 1) {
++			IOLog("SWEET FB p2a2 E4: presents=%u (window target 60)\n", p2a2_win_presents);
++		}
+ 	}
+ 
+ 
+@@ -916,6 +919,30 @@
+ 						}
+ 						dpuFlipTo((uint32_t)phys, ss, ss->bytesPerRow);
+ 						OSSafeReleaseNULL(ss);
++						if (sweet_fb_p2a2 && sweet_fb_p2a2_e4 && p2a2_win_presents >= 60) {
++							IOLog("SWEET FB p2a2 E4/E5 60win: presents=%u nReal(0/1/2+)=%u/%u/%u mask(1/other)=%u/%u rej(layers/surf/rect/phys/nofind)=%u/%u/%u/%u/%u",
++							    p2a2_win_presents, p2a2_win_nreal0, p2a2_win_nreal1, p2a2_win_nreal2p,
++							    p2a2_win_mask1, p2a2_win_maskother,
++							    p2a2_win_rej_layers, p2a2_win_rej_surf, p2a2_win_rej_rect, p2a2_win_rej_phys, p2a2_win_rej_nofind);
++							if (sweet_fb_p2a2_e5) {
++								uint64_t mavg = p2a2_t_memcpy_cnt ? (p2a2_t_memcpy_sum / p2a2_t_memcpy_cnt) : 0;
++								uint64_t favg = p2a2_t_fence_cnt ? (p2a2_t_fence_sum / p2a2_t_fence_cnt) : 0;
++								uint64_t flavg = p2a2_t_flip_cnt ? (p2a2_t_flip_sum / p2a2_t_flip_cnt) : 0;
++								IOLog("SWEET FB p2a2 E5 ticks: fence cnt=%llu min=%llu avg=%llu max=%llu | memcpy cnt=%llu min=%llu avg=%llu max=%llu | flip cnt=%llu min=%llu avg=%llu max=%llu",
++								    (unsigned long long)p2a2_t_fence_cnt,
++								    (p2a2_t_fence_cnt? (unsigned long long)p2a2_t_fence_min : 0ULL), (unsigned long long)favg, (unsigned long long)p2a2_t_fence_max,
++								    (unsigned long long)p2a2_t_memcpy_cnt,
++								    (p2a2_t_memcpy_cnt? (unsigned long long)p2a2_t_memcpy_min : 0ULL), (unsigned long long)mavg, (unsigned long long)p2a2_t_memcpy_max,
++								    (unsigned long long)p2a2_t_flip_cnt,
++								    (p2a2_t_flip_cnt? (unsigned long long)p2a2_t_flip_min : 0ULL), (unsigned long long)flavg, (unsigned long long)p2a2_t_flip_max);
++							}
++							p2a2_win_presents = 0; p2a2_win_nreal0 = p2a2_win_nreal1 = p2a2_win_nreal2p = 0;
++							p2a2_win_mask1 = p2a2_win_maskother = 0;
++							p2a2_win_rej_layers = p2a2_win_rej_surf = p2a2_win_rej_rect = p2a2_win_rej_phys = p2a2_win_rej_nofind = 0;
++							p2a2_t_memcpy_sum = p2a2_t_memcpy_min = (uint64_t)-1; p2a2_t_memcpy_max = p2a2_t_memcpy_cnt = 0;
++							p2a2_t_flip_sum = p2a2_t_flip_min = (uint64_t)-1; p2a2_t_flip_max = p2a2_t_flip_cnt = 0;
++							p2a2_t_fence_sum = p2a2_t_fence_min = (uint64_t)-1; p2a2_t_fence_max = p2a2_t_fence_cnt = 0;
++						}
+ 						return;
+ 					} else if (fPoolCount > 0 && ss->kernelAddress() != 0) {
+ 						uint32_t pi = fPoolIdx;
+@@ -965,6 +992,30 @@
+ 							p2a2_t_flip_cnt++;
+ 						}
+ 						OSSafeReleaseNULL(ss);
++						if (sweet_fb_p2a2 && sweet_fb_p2a2_e4 && p2a2_win_presents >= 60) {
++							IOLog("SWEET FB p2a2 E4/E5 60win: presents=%u nReal(0/1/2+)=%u/%u/%u mask(1/other)=%u/%u rej(layers/surf/rect/phys/nofind)=%u/%u/%u/%u/%u",
++							    p2a2_win_presents, p2a2_win_nreal0, p2a2_win_nreal1, p2a2_win_nreal2p,
++							    p2a2_win_mask1, p2a2_win_maskother,
++							    p2a2_win_rej_layers, p2a2_win_rej_surf, p2a2_win_rej_rect, p2a2_win_rej_phys, p2a2_win_rej_nofind);
++							if (sweet_fb_p2a2_e5) {
++								uint64_t mavg = p2a2_t_memcpy_cnt ? (p2a2_t_memcpy_sum / p2a2_t_memcpy_cnt) : 0;
++								uint64_t favg = p2a2_t_fence_cnt ? (p2a2_t_fence_sum / p2a2_t_fence_cnt) : 0;
++								uint64_t flavg = p2a2_t_flip_cnt ? (p2a2_t_flip_sum / p2a2_t_flip_cnt) : 0;
++								IOLog("SWEET FB p2a2 E5 ticks: fence cnt=%llu min=%llu avg=%llu max=%llu | memcpy cnt=%llu min=%llu avg=%llu max=%llu | flip cnt=%llu min=%llu avg=%llu max=%llu",
++								    (unsigned long long)p2a2_t_fence_cnt,
++								    (p2a2_t_fence_cnt? (unsigned long long)p2a2_t_fence_min : 0ULL), (unsigned long long)favg, (unsigned long long)p2a2_t_fence_max,
++								    (unsigned long long)p2a2_t_memcpy_cnt,
++								    (p2a2_t_memcpy_cnt? (unsigned long long)p2a2_t_memcpy_min : 0ULL), (unsigned long long)mavg, (unsigned long long)p2a2_t_memcpy_max,
++								    (unsigned long long)p2a2_t_flip_cnt,
++								    (p2a2_t_flip_cnt? (unsigned long long)p2a2_t_flip_min : 0ULL), (unsigned long long)flavg, (unsigned long long)p2a2_t_flip_max);
++							}
++							p2a2_win_presents = 0; p2a2_win_nreal0 = p2a2_win_nreal1 = p2a2_win_nreal2p = 0;
++							p2a2_win_mask1 = p2a2_win_maskother = 0;
++							p2a2_win_rej_layers = p2a2_win_rej_surf = p2a2_win_rej_rect = p2a2_win_rej_phys = p2a2_win_rej_nofind = 0;
++							p2a2_t_memcpy_sum = p2a2_t_memcpy_min = (uint64_t)-1; p2a2_t_memcpy_max = p2a2_t_memcpy_cnt = 0;
++							p2a2_t_flip_sum = p2a2_t_flip_min = (uint64_t)-1; p2a2_t_flip_max = p2a2_t_flip_cnt = 0;
++							p2a2_t_fence_sum = p2a2_t_fence_min = (uint64_t)-1; p2a2_t_fence_max = p2a2_t_fence_cnt = 0;
++						}
+ 						return;
+ 					}
+ 					if (flip_diag < 8) {
