@@ -1,0 +1,13 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-14 02:47:56.726969946 +0000
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-14 02:44:10.032241622 +0000
+@@ -773,6 +773,9 @@
+ 	}
+ 	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
+ 		p2a2_win_presents++;
++		if ((p2a2_win_presents % 10) == 1) {
++			IOLog("SWEET FB p2a2 E4: presents=%u (window target 60)\n", p2a2_win_presents);
++		}
+ 	}
+ 
+ 
