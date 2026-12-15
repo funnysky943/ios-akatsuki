@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
 --- a/bsd/dev/sweet_gpu.c
 +++ b/bsd/dev/sweet_gpu.c
-@@ -535,6 +535,76 @@
+@@ -535,6 +535,70 @@
  static uint32_t gpu_last_fence;
  static vm_offset_t gpu_pt_blob;      /* where the page tables live */
  
@@ -64,14 +64,8 @@ diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
 +		return;
 +	if (sgp_win_start == 0)
 +		sgp_win_start = mach_absolute_time();
-+	if (sgp_wait_cnt >= 60 || sgp_submit_win >= 120) {
-+		static uint64_t last_log;
-+		uint64_t now = mach_absolute_time();
-+		/* rate-limit to avoid ring spam even under pathological ioctl patterns */
-+		if (last_log == 0 || (now - last_log) > 0) {
-+			last_log = now;
-+			sweetgpu_prof_log("window");
-+		}
++	if (sgp_submit_win >= 10 || sgp_wait_cnt >= 5) {
++		sweetgpu_prof_log("window");
 +	}
 +}
 +
