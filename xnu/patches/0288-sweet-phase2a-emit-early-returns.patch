@@ -1,17 +1,7 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
---- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-14 02:47:56.726969946 +0000
-+++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-14 03:21:22.635063337 +0000
-@@ -773,6 +773,9 @@
- 	}
- 	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
- 		p2a2_win_presents++;
-+		if ((p2a2_win_presents % 10) == 1) {
-+			IOLog("SWEET FB p2a2 E4: presents=%u (window target 60)\n", p2a2_win_presents);
-+		}
- 	}
- 
- 
-@@ -916,6 +919,30 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -919,6 +919,30 @@
  						}
  						dpuFlipTo((uint32_t)phys, ss, ss->bytesPerRow);
  						OSSafeReleaseNULL(ss);
@@ -42,7 +32,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  						return;
  					} else if (fPoolCount > 0 && ss->kernelAddress() != 0) {
  						uint32_t pi = fPoolIdx;
-@@ -965,6 +992,30 @@
+@@ -968,6 +992,30 @@
  							p2a2_t_flip_cnt++;
  						}
  						OSSafeReleaseNULL(ss);
