@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -3039,12 +3039,20 @@
+ 		if (_sgp_t0 != 0) {
+ 			uint64_t _dt = mach_absolute_time() - _sgp_t0;
+ 			sgp_submit_cnt++;
+ 			sgp_submit_dwords_sum += _sgp_dwords;
+ 			sgp_submit_cpu_sum += _dt;
+ 			if (_dt < sgp_submit_cpu_min) sgp_submit_cpu_min = _dt;
+ 			if (_dt > sgp_submit_cpu_max) sgp_submit_cpu_max = _dt;
+ 			sgp_submit_win++;
++#ifndef SWEET_GPU_PROF_DBG_SUBMIT_EVERY
++#define SWEET_GPU_PROF_DBG_SUBMIT_EVERY 10u
++#endif
++			if (sweetgpu_prof && (sgp_submit_win % SWEET_GPU_PROF_DBG_SUBMIT_EVERY) == 0u) {
++				printf("SWEET GPU prof dbg: submit_win=%u submit_cnt=%u dwords_sum=%llu last_dwords=%u last_cpu_ticks=%llu fence_last=%u\n",
++				    sgp_submit_win, sgp_submit_cnt, (unsigned long long)sgp_submit_dwords_sum, _sgp_dwords,
++				    (unsigned long long)_dt, gpu_last_fence);
++			}
+ 			sweetgpu_prof_maybe_log();
+ 		}
+ 		return seq;
+ 	}
