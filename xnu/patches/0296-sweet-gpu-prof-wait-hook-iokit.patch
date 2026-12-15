@@ -1,3 +1,4 @@
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
 --- a/iokit/Kernel/arm/SweetAdreno.cpp
 +++ b/iokit/Kernel/arm/SweetAdreno.cpp
 @@ -55,6 +55,8 @@
@@ -9,11 +10,11 @@
  void SweetAdrenoPublish(void);
  }
  
-@@ -259,11 +261,17 @@
+@@ -259,11 +261,18 @@
  SweetAdrenoUserClient::waitFence(uint32_t fence, uint64_t ns)
  {
  	uint64_t began = mach_absolute_time(), limit, cap, early;
-+	bool prof = sweet_gpu_prof_is_enabled() != 0;
++	bool prof = false;
 +	bool blocked = false;
  
  	if (fence == 0 || sweet_gpu_fence_done(fence)) {
@@ -21,13 +22,14 @@
 +			sweet_gpu_prof_note_wait(began, false, false);
  		return true;
  	}
++	prof = sweet_gpu_prof_is_enabled() != 0;
  	if (ns == 0) {
 +		if (prof)
 +			sweet_gpu_prof_note_wait(began, false, true);
  		return false;
  	}
  	nanoseconds_to_absolutetime(ns, &limit);
-@@ -272,17 +280,24 @@
+@@ -272,17 +279,24 @@
  	for (;;) {
  		uint64_t waited = mach_absolute_time() - began;
  		if (sweet_gpu_fence_done(fence)) {
