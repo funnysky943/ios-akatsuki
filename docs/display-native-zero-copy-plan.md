@@ -468,7 +468,7 @@ Use Phase 2a surface census (all fullscreen variants: formats like `0x42475241` 
 **Next instrumentation/fixes added (default-off, need CI build):**
 - 0293 (`xnu: add 0293 sweetgpu_prof submit/wait timing instrumentation`, `395c7ee`): `sweetgpu_prof=1` logs per-window GPU submit/wait ioctl counters (submit count/dwords/CPU ticks, wait count/blocked/already/timeout/wait ticks, fence last/done/lag). Use to distinguish GPU-execution-bound (waits blocked, large wait_ms) vs CPU/userspace-bound (waits return already-done, low wait_ms but slow frame cadence).
 - 0294 (`xnu: add 0294 sweet_ddrmax fixed DDR/MC0+SH0 vote test knob`, `fc7c311`): `sweet_ddrmax=1` pins SDM845 Apps RSC BCM vote for MC0/SH0 to 16/16 once (default off). Rationale: dipper-xnu reported DDR idled at 2/16 and boosted on activity; low DDR bandwidth is a plausible A630/UI complexity bottleneck on the same SoC. Conservative fixed-max test (no dynamic governor/restore); skip if TCS busy.
-- 0295/0296 (`xnu: fix 0293 sweetgpu_prof to hook IOKit submit/wait path`, `601542d`): 0293 instrumented BSD ioctl path only; actual Metal/freedreno workload uses `SweetAdrenoUserClient` (IOKit), which calls `sweet_gpu_submit()` directly and does its own `waitFence()` loop. 0295 moves submit profiling into `sweet_gpu_submit()` and exports `sweet_gpu_prof_is_enabled()`/`sweet_gpu_prof_note_wait()`; 0296 hooks `SweetAdrenoUserClient::waitFence()`.
+- 0295 (`xnu: fix 0293 sweetgpu_prof to hook IOKit submit path`, `601542d`, wait hook 0296 reverted `62312a1` then removed): 0293 instrumented BSD ioctl path only; actual Metal/freedreno workload uses `SweetAdrenoUserClient` (IOKit), which calls `sweet_gpu_submit()` directly. 0295 moves submit profiling into `sweet_gpu_submit()` and exports `sweet_gpu_prof_is_enabled()`/`sweet_gpu_prof_note_wait()`; IOKit `waitFence()` instrumentation was attempted but reverted due to patch/compile fragility (deferred).
 
 ### 10.11 gpufix38: DDR max applied, prof gap found (2026-12-15, kernelgpu18, `5596aa5`)
 
@@ -476,10 +476,10 @@ Use Phase 2a surface census (all fullscreen variants: formats like `0x42475241` 
 
 **Results:**
 - DDR vote applied: `SWEET DDR: vote 16/16 MC0=0x50000 SH0=0x5003c irq=0x1 status=0x10101/0x10101 done=1`.
-- `sweetgpu_prof` enabled but **no `SWEET GPU prof window` lines** (0). Cause: 0293 instrumented BSD ioctl submit/wait handlers only; actual workload uses IOKit `SweetAdrenoUserClient`. Fixed by 0295/0296.
-- E8 (12 windows, rough manual compare): fps_x10 = 7/60/47/54/103/420/281/157/383/93/93/213; present_total avg 20-26 us, fence ~2.5-3.4 us, memcpy/flip 0, direct path. Still scene-complexity-dependent (4.7–42 fps range) with DDR pinned max => DDR alone not the main limiter; needs profiled rerun for GPU-vs-CPU attribution.
+- `sweetgpu_prof` enabled but **no `SWEET GPU prof window` lines** (0) from that build (0293 hooked BSD ioctl path only; 0295 hooks IOKit submits in `sweet_gpu_submit()`). Waits from IOKit `waitFence()` not instrumented (0296 attempted, reverted).
+- E8 (12 windows, rough manual compare): fps_x10 = 7/60/47/54/103/420/281/157/383/93/93/213; present_total avg 20-26 us, fence ~2.5-3.4 us, memcpy/flip 0, direct path. Still scene-complexity-dependent (4.7–42 fps range) with DDR pinned max.
 
-**Next:** build kernelgpu19 with 0295/0296 (`601542d`), rerun same scene script with `sweetgpu_prof=1 sweet_ddrmax=1` to get submit/wait attribution.
+**Next:** build kernelgpu19 with 0295 (submit profiling in `sweet_gpu_submit()`) + `sweetgpu_prof=1 sweet_ddrmax=1`; even without IOKit wait counts, submit_win may trigger `SWEET GPU prof window:` logs (submit timing/dwords) to help attribute CPU-side submit overhead.
 
 ---
 
