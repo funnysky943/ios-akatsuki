@@ -443,6 +443,32 @@ Use Phase 2a surface census (all fullscreen variants: formats like `0x42475241` 
 
 **Go/no-go update:** direct zero-copy remains mechanically proven and now has full canonical-size coverage + no busy misses at `e3n=6` in this run. Memory cost is material (6×21.4 MB = ~128 MB wired, default-off). Remaining before any default-on/gating change: >=3 boots + >=10 min active UI + respring stress, confirm no presented-surface fallback (memcpy stays 0), no black/garble/freeze/panic, and decide acceptable memory/default policy. CPU-copy-into-pool fallback stays permanent; do not unify `fPool[2]`.
 
+
+### 10.10 gpufix37: E8 cadence/FPS diagnosis (2026-12-15, kernelgpu17, `bbbb3b3`)
+
+**Build/patch:** 0292 (`xnu: add 0292 Phase 2a E8 cadence/fps/present-path instrumentation`, `bbbb3b3`) on top of 0291. Adds `SWEET FB p2a2 E8` window summary (gated by existing `sweetfb_p2a2=1 sweetfb_p2a2_e5=1`): window wall-clock ticks + ns/ms conversion (timebase logged once), present interval min/avg/max, present() total min/avg/max, path counters (`direct/pool/cpublit/skip`), swap-call count, fps_x10.
+
+**Artifacts:** kernel `/home/sky/Downloads/kernel.developmentgpu17.sweet` (gpu17), image `tools/metal/out/gpufix37-kernelgpu17-p2a2-e7n6-e8/hakiosmetal-gpufix37-kernelgpu17-p2a2-e7n6-e8-boot.img`, log `~/ios-akatsuki/ring-gpufix37-kernelgpu17-p2a2-e7n6-e8.txt` (535,682 B, 14 completed 60-present windows). Cmdline: gpufix36 baseline (`sweetfb_p2a2=1 e2=1 e3=1 e4=1 e5=1 e7=1 e3n=6`, `cpus=8`, no `sweetfb_keepon=1`).
+
+**Timebase:** `1000000 ticks = 52,083,333 ns` (19.2 MHz).
+
+**E8 results (14 windows, 840 presents):**
+- Window 1 (boot): `fps_x10=5 window_ms=113217 interval avg_ms=1918 max_ms=75453 present_total avg_us=30 max_us=94 fence avg=58 memcpy=0 flip=0 path direct=57 pool=0 cpublit=3`.
+- Windows 2–4: `fps_x10=56/63/39` (heavy/early UI), interval avg 179/161/255 ms, present_total avg 24–26 us, fence avg 57–59, memcpy/flip 0, direct=60.
+- Window 5: `fps_x10=240` (simpler moment), interval avg 42 ms, present_total 25 us.
+- Windows 6–8: `fps_x10=76/79/159`, interval avg 133/127/63 ms.
+- Windows 9–11 (simple screen, user-reported smooth Wi‑Fi/settings-like): `fps_x10=405/436/471` (`40.5/43.6/47.1 fps`), interval avg 25/23/21 ms, present_total avg 27–30 us (max 104 us), fence avg 63–66 ticks, memcpy/flip 0, direct=60.
+- Windows 12–14 (heavier/complex again): `fps_x10=96/124/69`, interval avg 105/81/146 ms.
+
+**Conclusion (evidence-based):**
+- **Kernel present/scanout path is not the bottleneck.** `present_total` ~24–30 us avg (max ~104 us), fence wait ~3 us avg (58–66 ticks @ 19.2 MHz), memcpy/flip 0, direct zero-copy active. The display/scanout path can sustain ~47 fps on simple scenes (and is not the limiter there).
+- **Bottleneck is upstream frame production (render pace).** Present interval scales with scene complexity (21 ms simple → 127–1918 ms complex) while kernel present cost stays flat. This points to GPU/Metal render work and/or CPU-side command build / WindowServer pacing waiting for render completion (HakiosMetal/Metal translation + freedreno/turnip + A630 GPU execution/driver overhead), not to DPU flip/copy.
+- The zero-copy scanout work remains valid (copy removed; simple scenes prove near-60-capable path) but next FPS gains must come from the render/driver stack.
+
+**Next instrumentation/fixes added (default-off, need CI build):**
+- 0293 (`xnu: add 0293 sweetgpu_prof submit/wait timing instrumentation`, `395c7ee`): `sweetgpu_prof=1` logs per-window GPU submit/wait ioctl counters (submit count/dwords/CPU ticks, wait count/blocked/already/timeout/wait ticks, fence last/done/lag). Use to distinguish GPU-execution-bound (waits blocked, large wait_ms) vs CPU/userspace-bound (waits return already-done, low wait_ms but slow frame cadence).
+- 0294 (`xnu: add 0294 sweet_ddrmax fixed DDR/MC0+SH0 vote test knob`, `fc7c311`): `sweet_ddrmax=1` pins SDM845 Apps RSC BCM vote for MC0/SH0 to 16/16 once (default off). Rationale: dipper-xnu reported DDR idled at 2/16 and boosted on activity; low DDR bandwidth is a plausible A630/UI complexity bottleneck on the same SoC. Conservative fixed-max test (no dynamic governor/restore); skip if TCS busy.
+
 ---
 
-*End of draft (updated 2026-12-15 with gpufix36 E7 e3n=6 no-busy-miss direct-zero-copy evidence). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
+*End of draft (updated 2026-12-15 with gpufix37 E8 cadence diagnosis; 0293/0294 added for GPU/DDR profiling). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
