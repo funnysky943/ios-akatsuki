@@ -1,0 +1,92 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -82,10 +82,12 @@
+ static int sweet_surf_p2a2 = -1;
+ static int sweet_surf_p2a2_e2 = -1;
+ static int sweet_surf_p2a2_e7 = -1;
+-extern IOBufferMemoryDescriptor *sweet_p2a2_extra_mems[4];
++#define SWEET_P2A2_EXTRA_MAX_SLOTS 8
++extern IOBufferMemoryDescriptor *sweet_p2a2_extra_mems[SWEET_P2A2_EXTRA_MAX_SLOTS];
+ extern uint32_t sweet_p2a2_extra_count;
+-extern uint32_t sweet_p2a2_extra_inuse[4];
++extern uint32_t sweet_p2a2_extra_inuse[SWEET_P2A2_EXTRA_MAX_SLOTS];
+ extern uint32_t sweet_p2a2_extra_size;
++extern uint32_t sweet_p2a2_extra_max;
+ static void sweet_surf_phase2a_check(void)
+ {
+ 	if (sweet_surf_phase2a < 0) {
+@@ -119,7 +121,9 @@
+ 		memory->complete();     /* the client's range stops being wired */
+ 	}
+ 	if (memory != NULL && sweet_p2a2_extra_count > 0) {
+-		for (uint32_t ei = 0; ei < 4 && ei < sweet_p2a2_extra_count; ei++) {
++		uint32_t emax = sweet_p2a2_extra_max;
++		if (emax > SWEET_P2A2_EXTRA_MAX_SLOTS) emax = SWEET_P2A2_EXTRA_MAX_SLOTS;
++		for (uint32_t ei = 0; ei < emax && ei < sweet_p2a2_extra_count; ei++) {
+ 			if (sweet_p2a2_extra_inuse[ei] != 0 && sweet_p2a2_extra_mems[ei] == memory) {
+ 				sweet_p2a2_extra_inuse[ei] = 0;
+ 				IOLog("SWEET SURF p2a2 E7: released extra[%u] from id=%u\n", ei, id);
+@@ -848,7 +852,9 @@
+ 				}
+ 			}
+ 			if (mem == NULL && try_contig && sweet_surf_p2a2 && sweet_surf_p2a2_e7 == 1 && sweet_p2a2_extra_count > 0) {
+-				for (uint32_t ei = 0; ei < 4 && ei < sweet_p2a2_extra_count; ei++) {
++				uint32_t emax = sweet_p2a2_extra_max;
++				if (emax > SWEET_P2A2_EXTRA_MAX_SLOTS) emax = SWEET_P2A2_EXTRA_MAX_SLOTS;
++				for (uint32_t ei = 0; ei < emax && ei < sweet_p2a2_extra_count; ei++) {
+ 					if (sweet_p2a2_extra_inuse[ei] == 0 && sweet_p2a2_extra_mems[ei] != NULL && sweet_p2a2_extra_size >= s->allocSize) {
+ 						if (!OSCompareAndSwap(0, 1, (volatile UInt32 *)&sweet_p2a2_extra_inuse[ei]))
+ 							continue;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -503,10 +503,12 @@
+ 
+ static uint32_t sweet_fb_swaps_logged;
+ static uint64_t sweet_fb_swap_count;
+-IOBufferMemoryDescriptor *sweet_p2a2_extra_mems[4];
++#define SWEET_P2A2_EXTRA_MAX_SLOTS 8
++IOBufferMemoryDescriptor *sweet_p2a2_extra_mems[SWEET_P2A2_EXTRA_MAX_SLOTS];
+ uint32_t sweet_p2a2_extra_count = 0;
+-uint32_t sweet_p2a2_extra_inuse[4];
++uint32_t sweet_p2a2_extra_inuse[SWEET_P2A2_EXTRA_MAX_SLOTS];
+ uint32_t sweet_p2a2_extra_size = 0;
++uint32_t sweet_p2a2_extra_max = 4;
+ 
+ static int sweet_fb_phase2a = -1;
+ static uint64_t sweet_fb_phase2a_frames;
+@@ -668,11 +670,19 @@
+ 		if (sweet_fb_p2a2 && (sweet_fb_p2a2_e3 || sweet_fb_p2a2_e7)) {
+ 			/* cover all observed canonical alloc sizes (bpr=5888 sz=16957440, bpr=5760 sz=20840448/21381120) */
+ 			const mach_vm_size_t e3size = (mach_vm_size_t)21381120u;
+-			IOLog("SWEET FB p2a2 E3: attempting 4x extra slots size=%llu (canonical-max) with PhysContig (e3=%d e7=%d)\n", (unsigned long long)e3size, sweet_fb_p2a2_e3, sweet_fb_p2a2_e7);
++			uint32_t e3want = 4;
++			PE_parse_boot_argn("sweetfb_p2a2_e3n", &e3want, sizeof(e3want));
++			if (e3want < 1) e3want = 1;
++			if (e3want > SWEET_P2A2_EXTRA_MAX_SLOTS) e3want = SWEET_P2A2_EXTRA_MAX_SLOTS;
++			sweet_p2a2_extra_max = e3want;
++			IOLog("SWEET FB p2a2 E3: attempting %ux extra slots size=%llu (canonical-max) with PhysContig (e3=%d e7=%d)\n", sweet_p2a2_extra_max, (unsigned long long)e3size, sweet_fb_p2a2_e3, sweet_fb_p2a2_e7);
+ 			sweet_p2a2_extra_count = 0;
+ 			sweet_p2a2_extra_size = (uint32_t)e3size;
+-			for (int ei = 0; ei < 4; ei++) {
++			for (uint32_t ei = 0; ei < SWEET_P2A2_EXTRA_MAX_SLOTS; ei++) {
++				sweet_p2a2_extra_mems[ei] = NULL;
+ 				sweet_p2a2_extra_inuse[ei] = 0;
++			}
++			for (uint32_t ei = 0; ei < sweet_p2a2_extra_max; ei++) {
+ 				IOBufferMemoryDescriptor *emem = IOBufferMemoryDescriptor::inTaskWithOptions(
+ 				    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+ 				    e3size, page_size);
+@@ -689,9 +699,9 @@
+ 				}
+ 				sweet_p2a2_extra_mems[ei] = emem;
+ 				sweet_p2a2_extra_count++;
+-				IOLog("SWEET FB p2a2 E3: extra[%d] phys=%#llx len=%llu (held%s)\n", ei, (unsigned long long)ephys, (unsigned long long)elen, sweet_fb_p2a2_e7 ? ", e7-bind-eligible" : ", not bound");
++				IOLog("SWEET FB p2a2 E3: extra[%u] phys=%#llx len=%llu (held%s)\n", ei, (unsigned long long)ephys, (unsigned long long)elen, sweet_fb_p2a2_e7 ? ", e7-bind-eligible" : ", not bound");
+ 			}
+-			IOLog("SWEET FB p2a2 E3: allocated %u/4 extra canonical slots (e7 bind %s)\n", sweet_p2a2_extra_count, sweet_fb_p2a2_e7 ? "enabled" : "off");
++			IOLog("SWEET FB p2a2 E3: allocated %u/%u extra canonical slots (e7 bind %s)\n", sweet_p2a2_extra_count, sweet_p2a2_extra_max, sweet_fb_p2a2_e7 ? "enabled" : "off");
+ 		}
+ 	}
+ 	IOLog("SWEET FB: DPU flip %s (mode=%u orig=%#x current=%#x)\n",
