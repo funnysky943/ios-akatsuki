@@ -1,0 +1,27 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -858,7 +858,7 @@
+ 						{
+ 							IOByteCount elen = 0;
+ 							addr64_t ephys = slot->getPhysicalSegment(0, &elen, kIOMemoryMapperNone);
+-							IOLog("SWEET SURF p2a2 E7: bound canonical id=%u to extra[%u] phys=%#llx segLen=%llu (slotSize=%u alloc=%u bpr=%u)\n",
++							IOLog("SWEET SURF p2a2 E7: bound canonical prepub-id=%u to extra[%u] phys=%#llx segLen=%llu (slotSize=%u alloc=%u bpr=%u)\n",
+ 							    s->id, ei, (unsigned long long)ephys, (unsigned long long)elen, sweet_p2a2_extra_size, s->allocSize, s->bytesPerRow);
+ 						}
+ 						break;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -666,8 +666,9 @@
+ 		/* E3/E7: allocate extra canonical-sized PhysContig slots (held; e7 may bind them to surfaces) */
+ 		sweet_fb_phase2a_check();
+ 		if (sweet_fb_p2a2 && (sweet_fb_p2a2_e3 || sweet_fb_p2a2_e7)) {
+-			const mach_vm_size_t e3size = (mach_vm_size_t)16957440u;
+-			IOLog("SWEET FB p2a2 E3: attempting 4x extra slots size=%llu (canonical) with PhysContig (e3=%d e7=%d)\n", (unsigned long long)e3size, sweet_fb_p2a2_e3, sweet_fb_p2a2_e7);
++			/* cover all observed canonical alloc sizes (bpr=5888 sz=16957440, bpr=5760 sz=20840448/21381120) */
++			const mach_vm_size_t e3size = (mach_vm_size_t)21381120u;
++			IOLog("SWEET FB p2a2 E3: attempting 4x extra slots size=%llu (canonical-max) with PhysContig (e3=%d e7=%d)\n", (unsigned long long)e3size, sweet_fb_p2a2_e3, sweet_fb_p2a2_e7);
+ 			sweet_p2a2_extra_count = 0;
+ 			sweet_p2a2_extra_size = (uint32_t)e3size;
+ 			for (int ei = 0; ei < 4; ei++) {
