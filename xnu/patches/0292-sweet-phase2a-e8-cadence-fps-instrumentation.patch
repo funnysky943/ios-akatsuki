@@ -1,0 +1,210 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -523,6 +523,13 @@
+ static uint64_t p2a2_t_memcpy_sum = 0, p2a2_t_memcpy_min = (uint64_t)-1, p2a2_t_memcpy_max = 0, p2a2_t_memcpy_cnt = 0;
+ static uint64_t p2a2_t_flip_sum = 0, p2a2_t_flip_min = (uint64_t)-1, p2a2_t_flip_max = 0, p2a2_t_flip_cnt = 0;
+ static uint64_t p2a2_t_fence_sum = 0, p2a2_t_fence_min = (uint64_t)-1, p2a2_t_fence_max = 0, p2a2_t_fence_cnt = 0;
++extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++/* p2a2 E8 cadence / full-path timing (default-off, gated by e5) */
++static uint64_t p2a2_win_last_present_t = 0;
++static uint64_t p2a2_t_interval_sum = 0, p2a2_t_interval_min = (uint64_t)-1, p2a2_t_interval_max = 0, p2a2_t_interval_cnt = 0;
++static uint64_t p2a2_t_present_sum = 0, p2a2_t_present_min = (uint64_t)-1, p2a2_t_present_max = 0, p2a2_t_present_cnt = 0;
++static uint32_t p2a2_path_direct = 0, p2a2_path_pool = 0, p2a2_path_cpublit = 0, p2a2_path_skip = 0;
++static uint32_t p2a2_win_swapcalls = 0;
+ static void sweet_fb_phase2a_check(void)
+ {
+ 	if (sweet_fb_phase2a < 0) {
+@@ -777,21 +784,48 @@
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
++	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
++		p2a2_win_swapcalls++;
++	}
+ }
+ 
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	uint64_t p2a2_t_entry = 0;
+ 	sweet_fb_phase2a_check();
++	if (sweet_fb_p2a2 && sweet_fb_p2a2_e5)
++		p2a2_t_entry = mach_absolute_time();
+ 	if (sweet_fb_phase2a && (++sweet_fb_phase2a_frames % 300 == 0)) {
+ 		IOLog("SWEET FB p2a: present sample #%llu mask=%#x\n", (unsigned long long)sweet_fb_phase2a_frames, mask);
+ 	}
+ 	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4) {
+ 		p2a2_win_presents++;
++		p2a2_win_swapcalls++;
+ 		if ((p2a2_win_presents % 10) == 1) {
+ 			IOLog("SWEET FB p2a2 E4: presents=%u (window target 60)\n", p2a2_win_presents);
+ 		}
++		if (sweet_fb_p2a2_e5 && p2a2_t_entry != 0) {
++			static int p2a2_tb_logged = 0;
++			if (!p2a2_tb_logged) {
++				extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
++				uint64_t tb_ns = 0;
++				absolutetime_to_nanoseconds(1000000ULL, &tb_ns);
++				IOLog("SWEET FB p2a2 E8: timebase 1000000 ticks = %llu ns\n", (unsigned long long)tb_ns);
++				p2a2_tb_logged = 1;
++			}
++			if (p2a2_win_start_ticks == 0)
++				p2a2_win_start_ticks = p2a2_t_entry;
++			if (p2a2_win_last_present_t != 0) {
++				uint64_t dti = p2a2_t_entry - p2a2_win_last_present_t;
++				p2a2_t_interval_sum += dti;
++				if (dti < p2a2_t_interval_min) p2a2_t_interval_min = dti;
++				if (dti > p2a2_t_interval_max) p2a2_t_interval_max = dti;
++				p2a2_t_interval_cnt++;
++			}
++			p2a2_win_last_present_t = p2a2_t_entry;
++		}
+ 	}
+ 
+ 
+@@ -935,6 +969,15 @@
+ 						}
+ 						dpuFlipTo((uint32_t)phys, ss, ss->bytesPerRow);
+ 						OSSafeReleaseNULL(ss);
++						if (sweet_fb_p2a2 && sweet_fb_p2a2_e5) {
++							p2a2_path_direct++;
++							if (p2a2_t_entry != 0) {
++								uint64_t dtp = mach_absolute_time() - p2a2_t_entry;
++								p2a2_t_present_sum += dtp; p2a2_t_present_cnt++;
++								if (dtp < p2a2_t_present_min) p2a2_t_present_min = dtp;
++								if (dtp > p2a2_t_present_max) p2a2_t_present_max = dtp;
++							}
++						}
+ 						if (sweet_fb_p2a2 && sweet_fb_p2a2_e4 && p2a2_win_presents >= 60) {
+ 							IOLog("SWEET FB p2a2 E4/E5 60win: presents=%u nReal(0/1/2+)=%u/%u/%u mask(1/other)=%u/%u rej(layers/surf/rect/phys/nofind)=%u/%u/%u/%u/%u",
+ 							    p2a2_win_presents, p2a2_win_nreal0, p2a2_win_nreal1, p2a2_win_nreal2p,
+@@ -951,6 +994,20 @@
+ 								    (p2a2_t_memcpy_cnt? (unsigned long long)p2a2_t_memcpy_min : 0ULL), (unsigned long long)mavg, (unsigned long long)p2a2_t_memcpy_max,
+ 								    (unsigned long long)p2a2_t_flip_cnt,
+ 								    (p2a2_t_flip_cnt? (unsigned long long)p2a2_t_flip_min : 0ULL), (unsigned long long)flavg, (unsigned long long)p2a2_t_flip_max);
++								uint64_t win_now = mach_absolute_time();
++								uint64_t win_elapsed = (p2a2_win_start_ticks != 0 && win_now >= p2a2_win_start_ticks) ? (win_now - p2a2_win_start_ticks) : 0;
++								uint64_t iavg = p2a2_t_interval_cnt ? (p2a2_t_interval_sum / p2a2_t_interval_cnt) : 0;
++								uint64_t pavg = p2a2_t_present_cnt ? (p2a2_t_present_sum / p2a2_t_present_cnt) : 0;
++								uint64_t win_ns = 0, iavg_ns = 0, pavg_ns = 0;
++								absolutetime_to_nanoseconds(win_elapsed, &win_ns);
++								absolutetime_to_nanoseconds(iavg, &iavg_ns);
++								absolutetime_to_nanoseconds(pavg, &pavg_ns);
++								uint64_t fps_x10 = (win_ns > 0) ? ((uint64_t)p2a2_win_presents * 10000000000ULL / win_ns) : 0;
++								IOLog("SWEET FB p2a2 E8 cadence: window_ms=%llu presents=%u swaps=%u fps_x10=%llu interval cnt=%llu avg_ticks=%llu avg_ms=%llu max_ticks=%llu | present_total cnt=%llu avg_ticks=%llu avg_us=%llu max_ticks=%llu | path direct=%u pool=%u cpublit=%u skip=%u",
++								    (unsigned long long)(win_ns / 1000000ULL), p2a2_win_presents, p2a2_win_swapcalls, (unsigned long long)fps_x10,
++								    (unsigned long long)p2a2_t_interval_cnt, (unsigned long long)iavg, (unsigned long long)(iavg_ns / 1000000ULL), (unsigned long long)p2a2_t_interval_max,
++								    (unsigned long long)p2a2_t_present_cnt, (unsigned long long)pavg, (unsigned long long)(pavg_ns / 1000ULL), (unsigned long long)p2a2_t_present_max,
++								    p2a2_path_direct, p2a2_path_pool, p2a2_path_cpublit, p2a2_path_skip);
+ 							}
+ 							p2a2_win_presents = 0; p2a2_win_nreal0 = p2a2_win_nreal1 = p2a2_win_nreal2p = 0;
+ 							p2a2_win_mask1 = p2a2_win_maskother = 0;
+@@ -958,6 +1015,10 @@
+ 							p2a2_t_memcpy_sum = p2a2_t_memcpy_min = (uint64_t)-1; p2a2_t_memcpy_max = p2a2_t_memcpy_cnt = 0;
+ 							p2a2_t_flip_sum = p2a2_t_flip_min = (uint64_t)-1; p2a2_t_flip_max = p2a2_t_flip_cnt = 0;
+ 							p2a2_t_fence_sum = p2a2_t_fence_min = (uint64_t)-1; p2a2_t_fence_max = p2a2_t_fence_cnt = 0;
++							p2a2_win_start_ticks = 0; p2a2_win_last_present_t = 0;
++							p2a2_t_interval_sum = 0; p2a2_t_interval_min = (uint64_t)-1; p2a2_t_interval_max = 0; p2a2_t_interval_cnt = 0;
++							p2a2_t_present_sum = 0; p2a2_t_present_min = (uint64_t)-1; p2a2_t_present_max = 0; p2a2_t_present_cnt = 0;
++							p2a2_path_direct = 0; p2a2_path_pool = 0; p2a2_path_cpublit = 0; p2a2_path_skip = 0; p2a2_win_swapcalls = 0;
+ 						}
+ 						return;
+ 					} else if (fPoolCount > 0 && ss->kernelAddress() != 0) {
+@@ -1008,6 +1069,15 @@
+ 							p2a2_t_flip_cnt++;
+ 						}
+ 						OSSafeReleaseNULL(ss);
++						if (sweet_fb_p2a2 && sweet_fb_p2a2_e5) {
++							p2a2_path_pool++;
++							if (p2a2_t_entry != 0) {
++								uint64_t dtp = mach_absolute_time() - p2a2_t_entry;
++								p2a2_t_present_sum += dtp; p2a2_t_present_cnt++;
++								if (dtp < p2a2_t_present_min) p2a2_t_present_min = dtp;
++								if (dtp > p2a2_t_present_max) p2a2_t_present_max = dtp;
++							}
++						}
+ 						if (sweet_fb_p2a2 && sweet_fb_p2a2_e4 && p2a2_win_presents >= 60) {
+ 							IOLog("SWEET FB p2a2 E4/E5 60win: presents=%u nReal(0/1/2+)=%u/%u/%u mask(1/other)=%u/%u rej(layers/surf/rect/phys/nofind)=%u/%u/%u/%u/%u",
+ 							    p2a2_win_presents, p2a2_win_nreal0, p2a2_win_nreal1, p2a2_win_nreal2p,
+@@ -1024,6 +1094,20 @@
+ 								    (p2a2_t_memcpy_cnt? (unsigned long long)p2a2_t_memcpy_min : 0ULL), (unsigned long long)mavg, (unsigned long long)p2a2_t_memcpy_max,
+ 								    (unsigned long long)p2a2_t_flip_cnt,
+ 								    (p2a2_t_flip_cnt? (unsigned long long)p2a2_t_flip_min : 0ULL), (unsigned long long)flavg, (unsigned long long)p2a2_t_flip_max);
++								uint64_t win_now = mach_absolute_time();
++								uint64_t win_elapsed = (p2a2_win_start_ticks != 0 && win_now >= p2a2_win_start_ticks) ? (win_now - p2a2_win_start_ticks) : 0;
++								uint64_t iavg = p2a2_t_interval_cnt ? (p2a2_t_interval_sum / p2a2_t_interval_cnt) : 0;
++								uint64_t pavg = p2a2_t_present_cnt ? (p2a2_t_present_sum / p2a2_t_present_cnt) : 0;
++								uint64_t win_ns = 0, iavg_ns = 0, pavg_ns = 0;
++								absolutetime_to_nanoseconds(win_elapsed, &win_ns);
++								absolutetime_to_nanoseconds(iavg, &iavg_ns);
++								absolutetime_to_nanoseconds(pavg, &pavg_ns);
++								uint64_t fps_x10 = (win_ns > 0) ? ((uint64_t)p2a2_win_presents * 10000000000ULL / win_ns) : 0;
++								IOLog("SWEET FB p2a2 E8 cadence: window_ms=%llu presents=%u swaps=%u fps_x10=%llu interval cnt=%llu avg_ticks=%llu avg_ms=%llu max_ticks=%llu | present_total cnt=%llu avg_ticks=%llu avg_us=%llu max_ticks=%llu | path direct=%u pool=%u cpublit=%u skip=%u",
++								    (unsigned long long)(win_ns / 1000000ULL), p2a2_win_presents, p2a2_win_swapcalls, (unsigned long long)fps_x10,
++								    (unsigned long long)p2a2_t_interval_cnt, (unsigned long long)iavg, (unsigned long long)(iavg_ns / 1000000ULL), (unsigned long long)p2a2_t_interval_max,
++								    (unsigned long long)p2a2_t_present_cnt, (unsigned long long)pavg, (unsigned long long)(pavg_ns / 1000ULL), (unsigned long long)p2a2_t_present_max,
++								    p2a2_path_direct, p2a2_path_pool, p2a2_path_cpublit, p2a2_path_skip);
+ 							}
+ 							p2a2_win_presents = 0; p2a2_win_nreal0 = p2a2_win_nreal1 = p2a2_win_nreal2p = 0;
+ 							p2a2_win_mask1 = p2a2_win_maskother = 0;
+@@ -1031,6 +1115,10 @@
+ 							p2a2_t_memcpy_sum = p2a2_t_memcpy_min = (uint64_t)-1; p2a2_t_memcpy_max = p2a2_t_memcpy_cnt = 0;
+ 							p2a2_t_flip_sum = p2a2_t_flip_min = (uint64_t)-1; p2a2_t_flip_max = p2a2_t_flip_cnt = 0;
+ 							p2a2_t_fence_sum = p2a2_t_fence_min = (uint64_t)-1; p2a2_t_fence_max = p2a2_t_fence_cnt = 0;
++							p2a2_win_start_ticks = 0; p2a2_win_last_present_t = 0;
++							p2a2_t_interval_sum = 0; p2a2_t_interval_min = (uint64_t)-1; p2a2_t_interval_max = 0; p2a2_t_interval_cnt = 0;
++							p2a2_t_present_sum = 0; p2a2_t_present_min = (uint64_t)-1; p2a2_t_present_max = 0; p2a2_t_present_cnt = 0;
++							p2a2_path_direct = 0; p2a2_path_pool = 0; p2a2_path_cpublit = 0; p2a2_path_skip = 0; p2a2_win_swapcalls = 0;
+ 						}
+ 						return;
+ 					}
+@@ -1229,6 +1317,15 @@
+ 	if (fDpuFlipOn && fScanoutPhys != (uint32_t)fPhys) {
+ 		dpuFlipTo((uint32_t)fPhys, NULL, fRowBytes);
+ 	}
++	if (sweet_fb_p2a2 && sweet_fb_p2a2_e5) {
++		p2a2_path_cpublit++;
++		if (p2a2_t_entry != 0) {
++			uint64_t dtp = mach_absolute_time() - p2a2_t_entry;
++			p2a2_t_present_sum += dtp; p2a2_t_present_cnt++;
++			if (dtp < p2a2_t_present_min) p2a2_t_present_min = dtp;
++			if (dtp > p2a2_t_present_max) p2a2_t_present_max = dtp;
++		}
++	}
+ 	if (sweet_fb_p2a2 && sweet_fb_p2a2_e4 && p2a2_win_presents >= 60) {
+ 		IOLog("SWEET FB p2a2 E4/E5 60win: presents=%u nReal(0/1/2+)=%u/%u/%u mask(1/other)=%u/%u rej(layers/surf/rect/phys/nofind)=%u/%u/%u/%u/%u",
+ 		    p2a2_win_presents, p2a2_win_nreal0, p2a2_win_nreal1, p2a2_win_nreal2p,
+@@ -1245,6 +1342,20 @@
+ 			    (p2a2_t_memcpy_cnt? (unsigned long long)p2a2_t_memcpy_min : 0ULL), (unsigned long long)mavg, (unsigned long long)p2a2_t_memcpy_max,
+ 			    (unsigned long long)p2a2_t_flip_cnt,
+ 			    (p2a2_t_flip_cnt? (unsigned long long)p2a2_t_flip_min : 0ULL), (unsigned long long)flavg, (unsigned long long)p2a2_t_flip_max);
++			uint64_t win_now = mach_absolute_time();
++			uint64_t win_elapsed = (p2a2_win_start_ticks != 0 && win_now >= p2a2_win_start_ticks) ? (win_now - p2a2_win_start_ticks) : 0;
++			uint64_t iavg = p2a2_t_interval_cnt ? (p2a2_t_interval_sum / p2a2_t_interval_cnt) : 0;
++			uint64_t pavg = p2a2_t_present_cnt ? (p2a2_t_present_sum / p2a2_t_present_cnt) : 0;
++			uint64_t win_ns = 0, iavg_ns = 0, pavg_ns = 0;
++			absolutetime_to_nanoseconds(win_elapsed, &win_ns);
++			absolutetime_to_nanoseconds(iavg, &iavg_ns);
++			absolutetime_to_nanoseconds(pavg, &pavg_ns);
++			uint64_t fps_x10 = (win_ns > 0) ? ((uint64_t)p2a2_win_presents * 10000000000ULL / win_ns) : 0;
++			IOLog("SWEET FB p2a2 E8 cadence: window_ms=%llu presents=%u swaps=%u fps_x10=%llu interval cnt=%llu avg_ticks=%llu avg_ms=%llu max_ticks=%llu | present_total cnt=%llu avg_ticks=%llu avg_us=%llu max_ticks=%llu | path direct=%u pool=%u cpublit=%u skip=%u",
++			    (unsigned long long)(win_ns / 1000000ULL), p2a2_win_presents, p2a2_win_swapcalls, (unsigned long long)fps_x10,
++			    (unsigned long long)p2a2_t_interval_cnt, (unsigned long long)iavg, (unsigned long long)(iavg_ns / 1000000ULL), (unsigned long long)p2a2_t_interval_max,
++			    (unsigned long long)p2a2_t_present_cnt, (unsigned long long)pavg, (unsigned long long)(pavg_ns / 1000ULL), (unsigned long long)p2a2_t_present_max,
++			    p2a2_path_direct, p2a2_path_pool, p2a2_path_cpublit, p2a2_path_skip);
+ 		}
+ 		/* reset */
+ 		p2a2_win_presents = 0; p2a2_win_nreal0 = p2a2_win_nreal1 = p2a2_win_nreal2p = 0;
+@@ -1253,6 +1364,10 @@
+ 		p2a2_t_memcpy_sum = p2a2_t_memcpy_min = (uint64_t)-1; p2a2_t_memcpy_max = p2a2_t_memcpy_cnt = 0;
+ 		p2a2_t_flip_sum = p2a2_t_flip_min = (uint64_t)-1; p2a2_t_flip_max = p2a2_t_flip_cnt = 0;
+ 		p2a2_t_fence_sum = p2a2_t_fence_min = (uint64_t)-1; p2a2_t_fence_max = p2a2_t_fence_cnt = 0;
++		p2a2_win_start_ticks = 0; p2a2_win_last_present_t = 0;
++		p2a2_t_interval_sum = 0; p2a2_t_interval_min = (uint64_t)-1; p2a2_t_interval_max = 0; p2a2_t_interval_cnt = 0;
++		p2a2_t_present_sum = 0; p2a2_t_present_min = (uint64_t)-1; p2a2_t_present_max = 0; p2a2_t_present_cnt = 0;
++		p2a2_path_direct = 0; p2a2_path_pool = 0; p2a2_path_cpublit = 0; p2a2_path_skip = 0; p2a2_win_swapcalls = 0;
+ 	}
+ }
+ 
