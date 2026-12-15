@@ -377,6 +377,33 @@ Use Phase 2a surface census (all fullscreen variants: formats like `0x42475241` 
 
 **Next work (evidence-driven):** do not enable direct-flip on IOSurface phys. Investigate a contiguous-backing strategy (e.g. make canonical scanout-eligible surfaces use preallocated contiguous memory / bind E3-style slots into the surface lifecycle) behind a new default-off flag; keep instrumentation; re-run E2-E5 after any allocator/backing change.
 
+
+### 10.7 gpufix34: E7 contiguous-slot bind — first direct zero-copy (2026-12-15, kernelgpu14, `2382ef5`+0289)
+
+**Build/patch:** 0289 (`xnu: add 0289 Phase 2a E7 bind canonical surfaces to contiguous slots`, `2382ef5`) on top of 0284–0288. When `sweetfb_p2a2=1 && sweetfb_p2a2_e7=1`, E3 allocates 4× 16,957,440 B PhysContig slots (as before) and canonical 1440x2880 BGRA surface creates that fail fresh contig alloc bind a free E3 slot as backing (retain+reuse; released on surface free). Fallback unchanged when e7 off / no slot fits / no slot free.
+
+**Artifacts:** kernel `/home/sky/Downloads/kernel.developmentgpu14.sweet` (gpu14), image `tools/metal/out/gpufix34-kernelgpu14-p2a2-e7/hakiosmetal-gpufix34-kernelgpu14-p2a2-e7-boot.img`, log `~/ios-akatsuki/ring-gpufix34-kernelgpu14-p2a2-e7.txt` (465929 B, 9 completed 60win windows; log pulled mid-10th window). Cmdline same as gpufix33 plus `sweetfb_p2a2_e7=1` (no `sweetfb_keepon=1`, `cpus=8`).
+
+**E3/E7 init (confirmed):** `enabled e1=0 e2=1 e3=1 e4=1 e5=1 e6=0 e7=1`. 4/4 extra canonical slots allocated (PhysContig, 16,957,440 B): `extra[0]=0xb959c000`, `extra[1]=0xba648000`, `extra[2]=0xbb674000`, `extra[3]=0xbc6a0000` (`e7 bind enabled`).
+
+**E7 binding (confirmed):** 16 binds / 14 releases / 5 `no free extra slot` (all 5 were size-mismatch: alloc 21,381,120 or 20,840,448 > slot 16,957,440; no "all slots busy" case). Bound surfaces were bpr=5888 alloc=16,957,440 (full contiguous segLen). Slots 0 and 1 were bound early and remained pinned (long-lived surfaces); slots 2 and 3 churned across later surfaces. Example: `bound canonical id=0 to extra[0] phys=0xb959c000 segLen=16957440 ... bpr=5888` and matching `released extra[3] from id=17` etc. (Instrumentation note: bind/seg log prints `id=0` because id is logged before `sweet_surface_publish()` assigns it; release logs show real ids — cosmetic only, not behavioral.)
+
+**E2 (same contiguity pattern):** 48 contig-cand (21 try=1, 27 try=0). Canonical fresh PhysContig allocs still fail; E7 slot bind is the fallback that provides contiguity for bpr=5888 16.9 MB surfaces.
+
+**Present path / direct zero-copy (confirmed):** 4 logged `SWEET FB: DPU zero-copy active: sid={2,3} phys=0xb959c000/0xba648000 len=16957440 bpr=5888` (flip_diag cap; path continued). **0** `DPU zero-copy via pool` lines. **0** `DPU flip: using pool` / CPU-blit / bpr-mismatch lines. The active scanout phys values match E7 slots 0/1 exactly.
+
+**E4/E5 (9 completed 60-present windows, 540 presents):**
+- Window 1: `nReal(0/1/2+)=2/58/0 mask(1/other)=58/2 rej(layers/surf/rect/phys/nofind)=2/0/0/0/0` (matches 2 `DPU flip reject layers: nReal=0`); fence cnt=60 min=40 avg=63 max=94; **memcpy cnt=0**; **flip cnt=0**.
+- Windows 2–9 (steady UI, 8 windows / 480 presents): all `nReal(0/1/2+)=0/60/0 mask(1/other)=60/0 rej=0/0/0/0/0`; fence cnt=60 avg ~61–66 ticks (min 38–50, max 80–113); **memcpy cnt=0 min=0 avg=0 max=0; flip cnt=0 min=0 avg=0 max=0** (direct-flip path does not memcpy and does not record memcpy/flip ticks; fence only).
+
+**Health:** no panic, no SIGSEGV/SIGBUS/crash loop. Only boot-time panic-buffer flush lines.
+
+**Go/no-go update (evidence-based):**
+- **Direct IOSurface→DPU zero-copy: FEASIBLE (mechanically proven) when surface backing is physically contiguous.** gpufix34 shows stable direct scanout of E7-bound contiguous IOSurfaces for 540+ presents with zero memcpy, zero pool-flip, zero rejects in steady state.
+- **Not yet "done/production-ready".** Coverage is partial: only bpr=5888 / 16,957,440 B canonical surfaces are slot-bound (5 larger bpr=5760 canonical candidates were size-mismatched and fell back to non-contig). Slot pool is small (4 slots, 2 pinned long-lived) and hardcoded to one size. The mechanism depends on E3 preallocated slots rather than solving general IOSurface contiguity.
+- **CPU-copy-into-pool fallback remains permanent** (and is still needed for non-fitting / non-eligible cases).
+- **Decision:** keep E7 as default-off diagnostic/bring-up evidence. Next step before any default-on behavior: (1) fix cosmetic id logging (log after publish / pass real id), (2) size slots to cover bpr=5760 canonical allocs too (or allocate per-size), (3) confirm >=99% canonical present-eligible surfaces are contiguous over >=3 boots + >=10 min active UI/respring stress, (4) verify no black/garble/freeze and sustained direct-flip (memcpy=0) under stress, (5) only then consider gating policy/defaults; do not unify `fPool[2]` with scanout pool.
+
 ---
 
-*End of draft (updated 2026-12-15 with gpufix28-33 E4/E5 capture and go/no-go). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
+*End of draft (updated 2026-12-15 with gpufix34 E7 direct-zero-copy evidence). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
