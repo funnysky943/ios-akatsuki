@@ -1,0 +1,161 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -547,6 +547,149 @@
+ static uint64_t sgp_wait_sum, sgp_wait_min = (uint64_t)-1, sgp_wait_max;
+ static uint32_t sgp_submit_win; /* submits since last log */
+ 
++/* ---- sweet_ddrmax=1: pin DDR/LLCC (MC0/SH0) BCM vote high (default off) ----
++ * SDM845 Apps RSC DDR vote (same mechanism as dipper-xnu mi8_ddr_vote_set).
++ * Dipper idles at DDR 2/16 and boosts on activity; we have no governor, so
++ * leaving DDR at a low boot default can starve GPU/CPU under complex UI scenes.
++ * This is a conservative fixed-max test knob (not a dynamic governor). */
++static int sweet_ddrmax = -1;
++static int sweet_ddrmax_done = 0;
++
++struct sweet_cmd_db_slave {
++	uint16_t id, header_offset, data_offset, count, version, reserved[3];
++};
++struct sweet_cmd_db_header {
++	uint32_t version;
++	uint8_t magic[4];
++	struct sweet_cmd_db_slave slave[8];
++	uint32_t checksum, reserved;
++	uint8_t data[];
++};
++struct sweet_cmd_db_entry {
++	char id[8];
++	uint32_t priority[2];
++	uint32_t address;
++	uint16_t length, offset;
++};
++
++static vm_offset_t
++sweet_cmd_db_map(void)
++{
++	static vm_offset_t va;
++	if (va == 0)
++		va = (vm_offset_t)ml_io_map(GPU_CMD_DB, 0x20000);
++	return va;
++}
++
++static uint32_t
++sweet_rpmh_address(const struct sweet_cmd_db_header *db, const char *name)
++{
++	char id[8] = { 0 };
++	strlcpy(id, name, sizeof(id));
++	for (unsigned s = 0; s < 8; s++) {
++		const struct sweet_cmd_db_slave *slave = &db->slave[s];
++		const struct sweet_cmd_db_entry *entry = (const struct sweet_cmd_db_entry *)(db->data + slave->header_offset);
++		if (slave->id == 0 || slave->header_offset >= 0x20000 - 0x1000 || slave->count > 512)
++			continue;
++		for (unsigned i = 0; i < slave->count; i++) {
++			if (memcmp(entry[i].id, id, sizeof(id)) == 0)
++				return entry[i].address;
++		}
++	}
++	return 0;
++}
++
++static void
++sweet_ddr_max_vote_once(void)
++{
++	const struct sweet_cmd_db_header *db;
++	static vm_offset_t rsc_va;
++	vm_offset_t base, tcs;
++	const char *const names[2] = { "MC0", "SH0" };
++	uint32_t address[2];
++	uint32_t sixteenths = 16;
++	uint32_t vote;
++	bool done = false;
++
++	if (sweet_ddrmax_done)
++		return;
++	sweet_ddrmax_done = 1;
++	if (sweet_ddrmax <= 0)
++		return;
++
++	db = (const struct sweet_cmd_db_header *)sweet_cmd_db_map();
++	if (db == (const struct sweet_cmd_db_header *)0) {
++		printf("SWEET DDR: cmd_db map failed\n");
++		return;
++	}
++	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
++		printf("SWEET DDR: bad cmd_db magic %02x %02x %02x %02x\n", db->magic[0], db->magic[1], db->magic[2], db->magic[3]);
++		return;
++	}
++	if (rsc_va == 0)
++		rsc_va = (vm_offset_t)ml_io_map(0x179e0000ull, 0x10000);
++	base = rsc_va;
++	tcs = base + 0xd00;
++	if (base == 0) {
++		printf("SWEET DDR: RSC map failed\n");
++		return;
++	}
++	vote = (0x3fffu * (sixteenths > 16 ? 16 : sixteenths)) / 16;
++	for (int i = 0; i < 2; i++) {
++		address[i] = sweet_rpmh_address(db, names[i]);
++		if (address[i] == 0) {
++			printf("SWEET DDR: no resource %s\n", names[i]);
++			return;
++		}
++	}
++	/* a free TCS 0: nothing enabled in it, no transfer under way */
++	if (*(volatile uint32_t *)(tcs + 0x1c) != 0 || (*(volatile uint32_t *)(tcs + 0x14) & (1u << 24))) {
++		printf("SWEET DDR: TCS 0 busy (CONTROL=%#x CMD_ENABLE=%#x), skip\n",
++		    *(volatile uint32_t *)(tcs + 0x14), *(volatile uint32_t *)(tcs + 0x1c));
++		return;
++	}
++	for (int i = 0; i < 2; i++) {
++		uint32_t command = (1u << 30) | (1u << 29) | (vote << 14) | vote;
++		*(volatile uint32_t *)(tcs + 0x30 + 20 * i) = (1u << 16) | (1u << 8) | 8u;
++		*(volatile uint32_t *)(tcs + 0x34 + 20 * i) = address[i];
++		*(volatile uint32_t *)(tcs + 0x38 + 20 * i) = command;
++	}
++	*(volatile uint32_t *)(tcs + 0x1c) = 3;
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(tcs + 0x14) = 1u << 16;
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(tcs + 0x14) = (1u << 16) | (1u << 24);
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (int t = 0; t < 20000; t++) {
++		if (*(volatile uint32_t *)(tcs + 0x04) & 1u) {
++			done = true;
++			break;
++		}
++		delay(10);
++	}
++	printf("SWEET DDR: vote %u/16 MC0=%#x SH0=%#x irq=%#x status=%#x/%#x done=%d\n",
++	    sixteenths, address[0], address[1],
++	    *(volatile uint32_t *)(tcs + 0x04),
++	    *(volatile uint32_t *)(tcs + 0x3c), *(volatile uint32_t *)(tcs + 0x3c + 20),
++	    done ? 1 : 0);
++	*(volatile uint32_t *)(tcs + 0x14) = 0;
++	*(volatile uint32_t *)(tcs + 0x1c) = 0;
++	*(volatile uint32_t *)(tcs + 0x08) = 1u;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++sweet_ddrmax_check(void)
++{
++	if (sweet_ddrmax >= 0)
++		return;
++	sweet_ddrmax = 0;
++	PE_parse_boot_argn("sweet_ddrmax", &sweet_ddrmax, sizeof(sweet_ddrmax));
++	if (sweet_ddrmax)
++		printf("SWEET DDR: sweet_ddrmax=%d\n", sweet_ddrmax);
++	sweet_ddr_max_vote_once();
++}
++
+ static void
+ sweetgpu_prof_check(void)
+ {
+@@ -2786,6 +2929,7 @@
+ 	if (!gpu_live || ib_iova == NULL || ib_dwords == NULL || count == 0) {
+ 		return 0;
+ 	}
++	sweet_ddrmax_check();
+ 	{
+ 		static int wake = -1;
+ 		static bool reported;
