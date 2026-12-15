@@ -428,6 +428,21 @@ Use Phase 2a surface census (all fullscreen variants: formats like `0x42475241` 
 - **Remaining coverage gap:** 4-slot pool exhaustion (10 busy misses this run). No observed fallback in sampled windows, but a missed canonical surface could be presented under different pressure → would fall back to pool-flip (safe, but loses zero-copy). Next tuning knob (default-off): increase slot count (e.g. 6–8) or make count configurable, balancing wired memory (21.4 MB/slot).
 - **Still required before any default-on:** >=3 boots + >=10 min active UI + respring stress with memcpy=0 dominant and no black/garble/freeze/panic; confirm no busy-miss on presented surfaces (or enlarge pool). Keep CPU-copy-into-pool fallback permanent; do not unify `fPool[2]`.
 
+
+### 10.9 gpufix36: E7 slot-count knob (0291, e3n=6) — busy misses eliminated (2026-12-15, kernelgpu16, `3e38216`)
+
+**Build/patch:** 0291 (`xnu: add 0291 Phase 2a E7 configurable slot-count knob (default 4, max 8)`, `3e38216`). Boot-arg `sweetfb_p2a2_e3n` (default 4, clamp 1..8). This run used `e3n=6`.
+
+**Artifacts:** kernel `/home/sky/Downloads/kernel.developmentgpu16.sweet` (gpu16), image `tools/metal/out/gpufix36-kernelgpu16-p2a2-e7n6/hakiosmetal-gpufix36-kernelgpu16-p2a2-e7n6-boot.img`, log `~/ios-akatsuki/ring-gpufix36-kernelgpu16-p2a2-e7n6.txt` (553,436 B, 10 completed 60win windows; pulled mid-session). Cmdline as gpufix35 plus `sweetfb_p2a2_e3n=6`.
+
+**E3/E7 init (confirmed):** `attempting 6x extra slots size=21381120 (canonical-max) ... allocated 6/6` (`0xb961c000, 0xbaa80000, 0xbbee4000, 0xbd448000, 0xbe8ac000, 0xbfd10000`).
+
+**E7 binding:** 34 binds / 31 releases / **0 `no free extra slot`** (vs 10 busy misses at 4 slots in gpufix35). Bind mix: 27× bpr=5888/16,957,440, 4× bpr=5760/20,840,448, 3× bpr=5760/21,381,120.
+
+**Present path / E4/E5 (10 windows / 600 presents):** 4 logged `DPU zero-copy active` (flip_diag cap; slots 0/1 phys). **0** pool-flip. Window 1: `nReal(0/1/2+)=3/57/0 mask=55/5 rej=3/0/0/0/0` (3 early nReal==0 rejects). Windows 2–10: all `nReal=0/60/0 mask=60/0 rej=0`; **memcpy cnt=0, flip cnt=0** every window; fence avg 59–69. No panic/SIGSEGV/SIGBUS/crash loop.
+
+**Go/no-go update:** direct zero-copy remains mechanically proven and now has full canonical-size coverage + no busy misses at `e3n=6` in this run. Memory cost is material (6×21.4 MB = ~128 MB wired, default-off). Remaining before any default-on/gating change: >=3 boots + >=10 min active UI + respring stress, confirm no presented-surface fallback (memcpy stays 0), no black/garble/freeze/panic, and decide acceptable memory/default policy. CPU-copy-into-pool fallback stays permanent; do not unify `fPool[2]`.
+
 ---
 
-*End of draft (updated 2026-12-15 with gpufix35 E7 full-canonical-size direct-zero-copy evidence). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
+*End of draft (updated 2026-12-15 with gpufix36 E7 e3n=6 no-busy-miss direct-zero-copy evidence). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
