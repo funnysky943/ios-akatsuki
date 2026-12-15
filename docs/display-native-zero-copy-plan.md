@@ -346,6 +346,37 @@ Use Phase 2a surface census (all fullscreen variants: formats like `0x42475241` 
 
 **Implications (delta):** E3 is now observable and succeeded at init (4/4 extra 16.9 MB contiguous slots held) under this boot — positive for physical feasibility of extra canonical slots at init, but **not** the same as proving long-term availability under all pressure/respring/soak without further tests. E2 remains a strong signal that runtime contiguous allocation of new canonical surfaces via the current SweetSurface contig path is failing and falls back to segmented/non-contig (segLen 16384). E4/E5 still need sustained/targeted runs (or lower debug window) to quantify would-be-eligibility and timing.
 
+
+### 10.6 gpufix28–33: 60win capture fix and first complete E2–E5 dataset (2026-12-14/15, kernelgpu11/12/13)
+
+**Build/patch chain:** gpufix28 (`kernelgpu11`, 0284+0285) and gpufix29 (`xnu-kernel11.zip`, +0286 300→60 window) still produced no E4/E5 60win/ticks in logs despite healthy boots. gpufix30 (no `sweetfb_keepon=1`) showed SpringBoard SIGSEGV crash loop in ring log (iOS setting/userdata state issue; resolved after userdata reflash, not a keepon/0286 regression). gpufix31 post-reflash boot was healthy (E3 4/4, E2 present) but still no 60win. gpufix32 (`xnu-kernelgpu12.zip`, 4210172, +0287 heartbeat) proved the counter path was alive (`SWEET FB p2a2 E4: presents=N (window target 60)` incrementing continuously to 591+) but no 60win/ticks/reset: `present()` took direct/pool-flip early-return paths before the end-of-function 60win emit. 0288 (`30521b5`, fixed by `d6aae77` to apply on top of 0287) emits+resets the 60win/E5 block before those early returns.
+
+**Artifacts (this run):** kernel `/home/sky/Downloads/kernel.developmentgpu13.sweet` (CI build including 0284–0288, commit `d6aae77` patch fix), image `tools/metal/out/gpufix33-kernelgpu13-p2a2-main/hakiosmetal-gpufix33-kernelgpu13-p2a2-main-boot.img`, log `~/ios-akatsuki/ring-gpufix33-kernelgpu13-p2a2-main.txt`. Cmdline: same as gpufix32, no `sweetfb_keepon=1`, `cpus=8`, `sweetfb_p2a2=1 sweetfb_p2a2_e2=1 sweetfb_p2a2_e3=1 sweetfb_p2a2_e4=1 sweetfb_p2a2_e5=1`.
+
+**E3 (boot prealloc, confirmed):** `allocated 4/4 extra canonical slots` (16,957,440 B, PhysContig, held/not bound) at phys `0xb961c000`, `0xba648000`, `0xbb6f4000`, `0xbc720000`. Confirms contiguous 16.9 MB PhysContig is feasible at early boot.
+
+**E2 (contiguity, confirmed same pattern):** 70 `contig-cand` lines total (29 try=1 canonical-like, 41 try=0 small). try=1: 22× `1440x2880 bpr=5888 sz=16957440`, 4× `1440x2880 bpr=5760 sz=21381120`, 3× `1440x2880 bpr=5760 sz=20840448`. **0/29 contig ok.** 29/29 `contig alloc failed` (PhysContig). 29/29 DIAG1 (`size=16588800 flags=0x10013` same contig flags) failed NULL. 29/29 DIAG2 (`no PhysContig`) returned a buffer but physically fragmented (`segLen=16384`, need 16.9–21.4 MB; released). No canonical IOSurface full-screen buffer was physically contiguous.
+
+**E4/E5 (first complete 60win capture, 23 completed windows + 1 in-progress = 24 windows started):** 0288 fix confirmed working (heartbeat advances and 60win emits+resets every 60 presents).
+- Window 1 (boot/transition): `nReal(0/1/2+)=4/56/0 mask(1/other)=56/4 rej(layers/surf/rect/phys/nofind)=4/0/0/0/0`; fence cnt=60 min=39 avg=60 max=98; memcpy cnt=56 min=76576 avg=106313 max=171917; flip cnt=56 min=49 avg=88 max=359. The 4 layer-rejects match 4 logged `DPU flip reject layers: nReal=0 ...` events.
+- Windows 2–23 (steady UI, 22 windows / 1320 presents): all `nReal(0/1/2+)=0/60/0 mask(1/other)=60/0 rej=0/0/0/0/0`; fence cnt=60 avg ~62–72 ticks (min 25–49, max 82–129); memcpy cnt=60 avg ~99k–134k ticks (min ~70k–77k, max ~163k–229k); flip cnt=60 avg ~74–94 ticks (min 48–60, max 96–1007, rare outliers). (Ticks are `mach_absolute_time()` units.)
+- Observed present path: **pool-flip** (CPU memcpy into contiguous pool + DPU flip to pool phys). 8 `SWEET FB: DPU zero-copy via pool[...]` lines logged (flip_diag cap); **no** `DPU zero-copy active` (direct IOSurface-phys flip) observed. Pool slots seen: `pool[0]=0xb75f4000`, `pool[1]=0xb8648000` (bpr 5888).
+
+**Go/no-go (explicit):**
+- **Direct zero-copy (IOSurface phys → DPU): NO-GO for current IOSurface path.** Present-shape eligibility is excellent (steady state 100% single full-screen layer, mask==1, rect match implied by zero rejects), but the source IOSurface full-screen buffers are not DPU-scanout-eligible: 0/29 canonical PhysContig allocs succeeded and all DIAG2 no-PhysContig allocations were fragmented (segLen 16384). A contiguous physical range is required.
+- **Pool-flip + CPU memcpy: KEEP as permanent safe fallback/current path.** It is active and stable in this log (no panic, no layer/phys rejects in steady state).
+- **E3 prealloc feasibility: positive but not a scanout solution by itself.** 4/4 contiguous 16.9 MB slots can be allocated at boot; using them for scanout would require a different binding/surface-ownership strategy (and is out of current evidence).
+- **Memcpy is the dominant measured cost** (~99k–134k ticks avg per present, 16.6 MB class) vs fence/flip (~60–90 ticks avg). Eliminating memcpy is the only meaningful zero-copy win target.
+
+**Practical go/no-go thresholds for any future direct-flip attempt (before enabling behavior):**
+1. Contiguity: >=99% of canonical full-screen present-eligible surfaces (1440x2880, bpr 5888/5760-aligned as applicable) are physically contiguous (`segLen >= need`) over >=3 boots and >=10 minutes active UI / respring stress.
+2. Eligibility: steady-state E4 windows show >=99% `nReal==1 mask==1` with zero unexplained phys/rect/surf rejects for the target path.
+3. Safety: no black/garbled/frozen frames, no panic, no fence starvation; pool-flip fallback remains available.
+4. Performance: memcpy count drops to ~0 on the direct-flip path and frame pacing/copy cost improves measurably vs pool-flip baseline (same scene).
+5. Rollout: keep `fPool[2]` CPU-copy path permanent; do not unify `fPool[2]` with any new scanout pool until (1)-(4) pass.
+
+**Next work (evidence-driven):** do not enable direct-flip on IOSurface phys. Investigate a contiguous-backing strategy (e.g. make canonical scanout-eligible surfaces use preallocated contiguous memory / bind E3-style slots into the surface lifecycle) behind a new default-off flag; keep instrumentation; re-run E2-E5 after any allocator/backing change.
+
 ---
 
-*End of draft (updated 2026-12-13 with external review, Phase 2a results, and gpufix26 follow-up notes). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
+*End of draft (updated 2026-12-15 with gpufix28-33 E4/E5 capture and go/no-go). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
