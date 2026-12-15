@@ -1,0 +1,54 @@
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -55,6 +55,8 @@
+ /* bsd/dev/sweet_gpu.c: CP state when a client fence never came back. */
+ void sweet_gpu_dump_cp_state(const char *why);
+ void sweet_gpu_report(const char *why);
++int sweet_gpu_prof_is_enabled(void);
++void sweet_gpu_prof_note_wait(uint64_t t0, bool blocked, bool timeout);
+ void SweetAdrenoPublish(void);
+ }
+ 
+@@ -259,11 +261,17 @@
+ SweetAdrenoUserClient::waitFence(uint32_t fence, uint64_t ns)
+ {
+ 	uint64_t began = mach_absolute_time(), limit, cap, early;
++	bool prof = sweet_gpu_prof_is_enabled() != 0;
++	bool blocked = false;
+ 
+ 	if (fence == 0 || sweet_gpu_fence_done(fence)) {
++		if (prof && fence != 0)
++			sweet_gpu_prof_note_wait(began, false, false);
+ 		return true;
+ 	}
+ 	if (ns == 0) {
++		if (prof)
++			sweet_gpu_prof_note_wait(began, false, true);
+ 		return false;
+ 	}
+ 	nanoseconds_to_absolutetime(ns, &limit);
+@@ -272,17 +280,24 @@
+ 	for (;;) {
+ 		uint64_t waited = mach_absolute_time() - began;
+ 		if (sweet_gpu_fence_done(fence)) {
++			if (prof)
++				sweet_gpu_prof_note_wait(began, blocked, false);
+ 			return true;
+ 		}
+ 		if (!sweet_gpu_ready()) {
++			if (prof)
++				sweet_gpu_prof_note_wait(began, blocked, true);
+ 			return false;
+ 		}
+ 		if (waited >= limit || waited >= cap) {
+ 			if (ns >= NSEC_PER_SEC && waited >= cap) {
+ 				sweet_gpu_mark_lost();
+ 			}
++			if (prof)
++				sweet_gpu_prof_note_wait(began, blocked, true);
+ 			return false;
+ 		}
++		blocked = true;
+ 		IOLockUnlock(gAdrenoLock);
+ 		if (waited < early) {           /* short jobs: spin; longer ones: sleep a millisecond at a time */
+ 			delay_for_interval(100, NSEC_PER_USEC);

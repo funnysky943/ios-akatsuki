@@ -1,0 +1,96 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -748,6 +748,30 @@
+ 	}
+ }
+ 
++int
++sweet_gpu_prof_is_enabled(void)
++{
++	sweetgpu_prof_check();
++	return sweetgpu_prof;
++}
++
++void
++sweet_gpu_prof_note_wait(uint64_t t0, bool blocked, bool timeout)
++{
++	if (!sweetgpu_prof || t0 == 0)
++		return;
++	{
++		uint64_t dt = mach_absolute_time() - t0;
++		sgp_wait_cnt++;
++		if (blocked) sgp_wait_blocked++; else sgp_wait_already++;
++		if (timeout) sgp_wait_timeout++;
++		sgp_wait_sum += dt;
++		if (dt < sgp_wait_min) sgp_wait_min = dt;
++		if (dt > sgp_wait_max) sgp_wait_max = dt;
++		sweetgpu_prof_maybe_log();
++	}
++}
++
+ /*
+  * Arena blocks. bgmtl-adddev runs several times per boot (launchd restarts it after each crash) and
+  * every run used to leak its buffers, which filled the 40 MiB arena in five goes; a freed block is
+@@ -2926,10 +2950,17 @@
+ uint32_t
+ sweet_gpu_submit(const uint64_t *ib_iova, const uint32_t *ib_dwords, unsigned count)
+ {
++	uint64_t _sgp_t0 = 0;
++	uint32_t _sgp_dwords = 0;
+ 	if (!gpu_live || ib_iova == NULL || ib_dwords == NULL || count == 0) {
+ 		return 0;
+ 	}
+ 	sweet_ddrmax_check();
++	sweetgpu_prof_check();
++	if (sweetgpu_prof) {
++		_sgp_t0 = mach_absolute_time();
++		for (unsigned _i = 0; _i < count; _i++) _sgp_dwords += ib_dwords[_i];
++	}
+ 	{
+ 		static int wake = -1;
+ 		static bool reported;
+@@ -3008,6 +3039,16 @@
+ 	{
+ 		uint32_t seq = gpu_cp_seq;
+ 		lck_mtx_unlock(gpu_lock);
++		if (_sgp_t0 != 0) {
++			uint64_t _dt = mach_absolute_time() - _sgp_t0;
++			sgp_submit_cnt++;
++			sgp_submit_dwords_sum += _sgp_dwords;
++			sgp_submit_cpu_sum += _dt;
++			if (_dt < sgp_submit_cpu_min) sgp_submit_cpu_min = _dt;
++			if (_dt > sgp_submit_cpu_max) sgp_submit_cpu_max = _dt;
++			sgp_submit_win++;
++			sweetgpu_prof_maybe_log();
++		}
+ 		return seq;
+ 	}
+ }
+@@ -3195,26 +3236,12 @@
+ 	{
+ 		uint64_t iova = bo->va + arg->offset;
+ 		uint32_t dwords = arg->dwords;
+-		uint64_t t0 = 0;
+-		sweetgpu_prof_check();
+-		if (sweetgpu_prof)
+-			t0 = mach_absolute_time();
+ 		uint32_t fence = sweet_gpu_submit(&iova, &dwords, 1);
+ 		if (fence == 0) {
+ 			return EIO;
+ 		}
+ 		gpu_last_fence = fence;
+ 		arg->fence = fence;
+-		if (sweetgpu_prof && t0 != 0) {
+-			uint64_t dt = mach_absolute_time() - t0;
+-			sgp_submit_cnt++;
+-			sgp_submit_dwords_sum += dwords;
+-			sgp_submit_cpu_sum += dt;
+-			if (dt < sgp_submit_cpu_min) sgp_submit_cpu_min = dt;
+-			if (dt > sgp_submit_cpu_max) sgp_submit_cpu_max = dt;
+-			sgp_submit_win++;
+-			sweetgpu_prof_maybe_log();
+-		}
+ 	}
+ 	return 0;
+ }
