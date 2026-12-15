@@ -404,6 +404,30 @@ Use Phase 2a surface census (all fullscreen variants: formats like `0x42475241` 
 - **CPU-copy-into-pool fallback remains permanent** (and is still needed for non-fitting / non-eligible cases).
 - **Decision:** keep E7 as default-off diagnostic/bring-up evidence. Next step before any default-on behavior: (1) fix cosmetic id logging (log after publish / pass real id), (2) size slots to cover bpr=5760 canonical allocs too (or allocate per-size), (3) confirm >=99% canonical present-eligible surfaces are contiguous over >=3 boots + >=10 min active UI/respring stress, (4) verify no black/garble/freeze and sustained direct-flip (memcpy=0) under stress, (5) only then consider gating policy/defaults; do not unify `fPool[2]` with scanout pool.
 
+
+### 10.8 gpufix35: E7 slot-size fix (0290) — bpr=5760 covered, 1020 presents memcpy=0 (2026-12-15, kernelgpu15, `6988c46`)
+
+**Build/patch:** 0290 (`xnu: add 0290 Phase 2a E7 slot size cover bpr=5760 and clarify bind log`, `6988c46`) on top of 0289. Slot size bumped to 21,381,120 B (canonical-max) to cover bpr=5760 allocs (20,840,448 / 21,381,120) in addition to bpr=5888 (16,957,440). Bind log clarified as `prepub-id`.
+
+**Artifacts:** kernel `/home/sky/Downloads/kernel.developmentgpu15.sweet` (gpu15), image `tools/metal/out/gpufix35-kernelgpu15-p2a2-e7/hakiosmetal-gpufix35-kernelgpu15-p2a2-e7-boot.img`, log `~/ios-akatsuki/ring-gpufix35-kernelgpu15-p2a2-e7.txt` (499,730 B, 17 completed 60win windows; pulled mid-18th). Same cmdline as gpufix34 (`e2-e5+e7=1`, no `sweetfb_keepon=1`, `cpus=8`).
+
+**E3/E7 init (confirmed):** `enabled e1=0 e2=1 e3=1 e4=1 e5=1 e6=0 e7=1`. 4/4 slots allocated (PhysContig, **21,381,120 B canonical-max**): `[0]=0xb961c000 [1]=0xbaa80000 [2]=0xbbfe4000 [3]=0xbd448000` (`e7 bind enabled`).
+
+**E7 binding (0290 confirmed):** 16 binds / 13 releases / 10 `no free extra slot`. **No size-mismatch misses.** Bind mix: 10× alloc=16,957,440 bpr=5888, 2× alloc=20,840,448 bpr=5760, 4× alloc=21,381,120 bpr=5760 (bpr=5760 now covered). All 10 misses were **busy-exhaustion** (`alloc=16957440 count=4 size=21381120`) — 4-slot pool fully occupied (slots 0/1 pinned long-lived; slots 2/3 churned). Missed surfaces fell back to normal alloc (non-contig risk remains for those specific surfaces).
+
+**Present path / direct zero-copy (confirmed):** 4 logged `SWEET FB: DPU zero-copy active` (flip_diag cap; path continued) — sids 2/3, phys `0xb961c000`/`0xbaa80000` (slots 0/1), len 21,381,120 bpr=5888. **0** `DPU zero-copy via pool`, **0** pool-flip/CPU-blit/bpr-mismatch.
+
+**E4/E5 (17 completed 60-present windows, 1020 presents):**
+- Window 1: `nReal(0/1/2+)=3/57/0 mask(1/other)=56/4 rej(layers/surf/rect/phys/nofind)=3/0/0/0/0` (matches 3 `DPU flip reject layers: nReal=0`); fence avg=57 min=41 max=89; **memcpy cnt=0; flip cnt=0**.
+- Windows 2–17 (steady UI, 16 windows / 960 presents): all `nReal(0/1/2+)=0/60/0 mask(1/other)=60/0 rej=0/0/0/0/0`; fence avg 59–66 (min 38–47, max 75–115); **memcpy cnt=0; flip cnt=0** for every window.
+
+**Health:** no panic, no SIGSEGV/SIGBUS/crash loop (boot-time panic-buffer flush only).
+
+**Go/no-go update:**
+- **Direct zero-copy remains FEASIBLE and now covers all observed canonical alloc sizes** (bpr=5888 + bpr=5760) when bound. 1020 presents with memcpy=0 / no pool-flip / no steady-state rejects.
+- **Remaining coverage gap:** 4-slot pool exhaustion (10 busy misses this run). No observed fallback in sampled windows, but a missed canonical surface could be presented under different pressure → would fall back to pool-flip (safe, but loses zero-copy). Next tuning knob (default-off): increase slot count (e.g. 6–8) or make count configurable, balancing wired memory (21.4 MB/slot).
+- **Still required before any default-on:** >=3 boots + >=10 min active UI + respring stress with memcpy=0 dominant and no black/garble/freeze/panic; confirm no busy-miss on presented surfaces (or enlarge pool). Keep CPU-copy-into-pool fallback permanent; do not unify `fPool[2]`.
+
 ---
 
-*End of draft (updated 2026-12-15 with gpufix34 E7 direct-zero-copy evidence). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
+*End of draft (updated 2026-12-15 with gpufix35 E7 full-canonical-size direct-zero-copy evidence). Proceed in order: **Phase 2a (instrumentation, default-off, gated)** → **Phase 2b (pool+backing, display output unchanged by default)** → **Phase 3 (direct flip with prerequisites)** → Phase 4/5 as informed. Implementation uses append-only patches under `xnu/patches/` with `python3 tools/check-hunk-counts.py xnu/patches` before pushes; provide exactly one boot image + exact `fastboot boot` + log checklist per test.*
