@@ -2,13 +2,13 @@ diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
 --- a/bsd/dev/sweet_gpu.c
 +++ b/bsd/dev/sweet_gpu.c
 @@ -2950,6 +2950,10 @@
+ 		return 0;
  	}
  	sweet_ddrmax_check();
- 	sweetgpu_prof_check();
 +	{
 +		static int _sgs_once = 0;
 +		if (!_sgs_once) { _sgs_once = 1; printf("SWEET GPU submit: reached (count=%u)\n", count); }
 +	}
+ 	sweetgpu_prof_check();
  	if (sweetgpu_prof) {
  		_sgp_t0 = mach_absolute_time();
- 		for (unsigned _i = 0; _i < count; _i++) _sgs_dwords += ib_dwords[_i];
